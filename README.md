@@ -231,7 +231,9 @@ Email addresses appear in the accounts tab and details. Piping `codex-relay acco
 
 ### Model and reasoning effort
 
-Relay restores the model and reasoning effort from the last recorded turn when you resume a chat or switch profiles. After using `/model`, send a message so Codex records your choice. Relay passes these choices on the command line and leaves `config.toml` unchanged.
+Relay keeps the model and reasoning effort for each chat across profile switches and `resume`. For example, start on Low and switch to Medium with `/model` while Codex is answering. The current answer can finish on Low. Once Codex records the new chat settings, Relay passes Medium to the next profile, even if the next request hits a limit immediately. Older logs without chat settings use the last recorded turn. Relay passes the choices on the command line and leaves `config.toml` unchanged.
+
+When a continuation closes or hits another limit, Relay checks the first recorded turn against the model and effort it requested. If they differ, Relay reports the mismatch without replaying the request. If the receiving client recorded only an unexpected default or no settings at all, Relay keeps the requested choice for the next switch and saves a recovery entry under `~/.config/codex-relay/restore/`. The entry applies only to that exact, unchanged conversation log. A later in-chat selection takes precedence.
 
 <details>
 <summary><strong>Override the model or effort for one chat</strong></summary>

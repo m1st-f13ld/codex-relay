@@ -1,17 +1,21 @@
-//! Per-conversation model selection. Only structured turn metadata is authoritative.
+//! Codex records the running turn and the settings for the next turn separately.
 use crate::{
     args::Client,
     runtime,
     sessions::{self, Conversation},
 };
-use serde_json::Value;
-use std::io::{BufRead, Read, Seek, SeekFrom};
+use serde_json::{Value, json};
+use std::{
+    fs::Metadata,
+    io::{BufRead, Read, Seek, SeekFrom},
+    os::unix::fs::MetadataExt,
+    path::PathBuf,
+};
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Choice {
     model: String,
     effort: Option<String>,
-    turn_id: Option<String>,
 }
 
 fn token(value: &Value) -> Option<String> {
@@ -23,20 +27,134 @@ fn token(value: &Value) -> Option<String> {
     .then(|| s.to_owned())
 }
 
-impl Choice {
-    pub(super) fn from_record(record: &Value) -> Option<Self> {
-        if record["type"] != "turn_context" {
-            return None;
+// Keep settings across polls. Compaction can repeat the old turn_context
+// long after /model changed the thread, even just before a limit.
+#[derive(Debug, Default)]
+pub(super) struct Selection {
+    applied: Option<Choice>,
+    turn: Option<Choice>,
+    turn_id: Option<String>,
+    first: Option<Choice>,
+    first_turn: Option<Choice>,
+    changed: bool,
+}
+
+impl Selection {
+    pub(super) fn observe(&mut self, record: &Value, id: &str) {
+        let p = &record["payload"];
+        let (context, applied) = match record["type"].as_str() {
+            Some("turn_context") => {
+                self.turn_id = token(&p["turn_id"]);
+                (p, false)
+            }
+            Some("event_msg")
+                if p["type"] == "thread_settings_applied"
+                    && p["thread_id"]
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(id)) =>
+            {
+                (&p["thread_settings"], true)
+            }
+            Some("event_msg") if p["type"] == "task_started" => {
+                self.turn_id = token(&p["turn_id"]);
+                return;
+            }
+            _ => return,
+        };
+        let Some(choice) = Choice::parse(context, applied) else {
+            return;
+        };
+        if applied || self.applied.is_none() {
+            let first = self.first.get_or_insert_with(|| choice.clone());
+            self.changed |= first != &choice;
         }
-        let context = &record["payload"];
-        let settings = &context["collaboration_mode"]["settings"];
-        Some(Self {
-            model: token(&context["model"]).or_else(|| token(&settings["model"]))?,
-            effort: token(&context["effort"])
+        if applied {
+            self.applied = Some(choice);
+        } else {
+            self.first_turn.get_or_insert_with(|| choice.clone());
+            self.turn = Some(choice);
+        }
+    }
+
+    pub(super) fn current(self) -> Option<Choice> {
+        self.applied.or(self.turn)
+    }
+
+    // A receiving client can fall back to its own defaults. Don't propagate
+    // that fallback to the next account. A later in-chat change still wins.
+    pub(super) fn verify(&mut self, expected: &Choice, item: Option<&Conversation>) -> bool {
+        let actual = self.first_turn.as_ref().or(self.first.as_ref());
+        let mismatch = actual.is_some_and(|c| !expected.matches(c));
+        if let Some(first) = actual.filter(|_| mismatch) {
+            eprintln!(
+                "Codex started the continuation with {} ({}). Relay requested {} ({}).",
+                first.model,
+                first.effort.as_deref().unwrap_or("default"),
+                expected.model,
+                expected.effort.as_deref().unwrap_or("default"),
+            );
+        }
+        if !self.changed && self.first.as_ref().is_none_or(|c| !expected.matches(c)) {
+            if let Some(item) = item
+                && expected.remember(item).is_err()
+            {
+                eprintln!("Relay could not save the requested settings for a later resume.");
+            }
+            self.applied = Some(expected.clone());
+        }
+        !mismatch
+    }
+}
+
+impl Choice {
+    fn parse(context: &Value, applied: bool) -> Option<Self> {
+        let nested = &context["collaboration_mode"]["settings"];
+        let model = token(&context["model"]).or_else(|| token(&nested["model"]))?;
+        let effort = if applied {
+            // A partial or malformed update must not erase a known choice.
+            let value = context
+                .get("reasoning_effort")
+                .or_else(|| nested.get("reasoning_effort"))?;
+            if value.is_null() {
+                None
+            } else {
+                Some(token(value)?)
+            }
+        } else {
+            token(&context["effort"])
                 .or_else(|| token(&context["reasoning_effort"]))
-                .or_else(|| token(&settings["reasoning_effort"])),
-            turn_id: token(&context["turn_id"]),
-        })
+                .or_else(|| token(&nested["reasoning_effort"]))
+        };
+        Some(Self { model, effort })
+    }
+
+    fn matches(&self, actual: &Self) -> bool {
+        self.model == actual.model && (self.effort.is_none() || self.effort == actual.effort)
+    }
+
+    // Only needed when a continuation failed to record the requested choice.
+    // A new turn, /model, or a replacement log invalidates the recovery entry.
+    fn recovery(id: &str) -> PathBuf {
+        runtime::home()
+            .join(".config/codex-relay/restore")
+            .join(format!("{id}.json"))
+    }
+
+    fn stamp(meta: &Metadata) -> Value {
+        json!([
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec()
+        ])
+    }
+
+    fn remember(&self, item: &Conversation) -> anyhow::Result<()> {
+        let meta = sessions::open_log(&item.path)?.get_ref().metadata()?;
+        let data =
+            json!({"stamp":Self::stamp(&meta),"model":self.model,"reasoning_effort":self.effort});
+        runtime::write_private(&Self::recovery(&item.id), serde_json::to_vec(&data)?)
     }
 
     pub(super) fn has_effort(&self) -> bool {
@@ -49,10 +167,26 @@ impl Choice {
         if id != item.id || cwd != item.cwd || !sessions::matches_file(&item.path, &id) {
             return None;
         }
-        // Search backwards in windows. Read each line from its true start,
-        // including a context that straddles the edge of a window.
-        let mut end = log.get_ref().metadata().ok()?.len();
+        let next = runtime::home()
+            .join(".config/codex-relay/next")
+            .join(format!("{id}.json"));
+        let next = runtime::read_small(&next, 4096)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        let meta = log.get_ref().metadata().ok()?;
+        let recovery = runtime::read_small(&Self::recovery(&id), 4096)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .filter(|obj| obj["stamp"] == Self::stamp(&meta))
+            .and_then(|obj| Self::parse(&obj, true));
+        if recovery.is_some() && next.is_none() {
+            return recovery;
+        }
+        // Search backwards in windows. Keep the newest entry of each kind
+        // even when a long tool result separates settings from the last turn.
+        let mut end = meta.len();
         let mut buf = Vec::new();
+        let mut latest = Selection::default();
         while end > 0 {
             let start = end.saturating_sub(256 * 1024);
             log.seek(SeekFrom::Start(start.saturating_sub(1))).ok()?;
@@ -60,65 +194,62 @@ impl Choice {
                 log.by_ref().take(end - start + 1).skip_until(b'\n').ok()?;
             }
             let mut offset = log.stream_position().ok()?;
-            let mut last = None;
+            let mut window = Selection::default();
             while offset < end {
                 let n = sessions::line(&mut log, &mut buf, sessions::RECORD_LIMIT).ok()?;
                 if n == 0 {
                     break;
                 }
                 offset += n as u64;
-                if std::str::from_utf8(&buf)
-                    .ok()
-                    .is_some_and(|s| s.contains("\"turn_context\""))
-                    && let Ok(record) = serde_json::from_slice(&buf)
-                    && let Some(choice) = Self::from_record(&record)
+                if std::str::from_utf8(&buf).ok().is_some_and(|s| {
+                    s.contains("\"turn_context\"")
+                        || s.contains("\"thread_settings_applied\"")
+                        || next.is_some() && s.contains("\"task_started\"")
+                }) && let Ok(record) = serde_json::from_slice(&buf)
                 {
-                    last = Some(choice);
+                    window.observe(&record, &id);
                 }
             }
-            if let Some(mut choice) = last {
-                choice.apply_next(&id);
-                return Some(choice);
+            latest.applied = latest.applied.or(window.applied);
+            latest.turn = latest.turn.or(window.turn);
+            latest.turn_id = latest.turn_id.or(window.turn_id);
+            if latest.applied.is_some() && (next.is_none() || latest.turn_id.is_some()) {
+                break;
             }
             end = start;
         }
-        None
-    }
-
-    // An embedded TUI cannot accept settings from a second client. Allow a
-    // user-local choice for the next resume, valid only for this exact turn.
-    fn apply_next(&mut self, id: &str) {
-        let Some(turn) = self.turn_id.as_deref() else {
-            return;
-        };
-        let path = runtime::home()
-            .join(".config/codex-relay/next")
-            .join(format!("{id}.json"));
-        if let Ok(bytes) = runtime::read_small(&path, 4096)
-            && let Ok(next) = serde_json::from_slice::<Value>(&bytes)
+        let mut choice = recovery.or(latest.applied).or(latest.turn)?;
+        if let (Some(next), Some(turn)) = (next, latest.turn_id)
             && next["turn_id"] == turn
             && let Some(effort) = token(&next["effort"])
         {
-            self.effort = Some(effort);
+            choice.effort = Some(effort);
         }
+        Some(choice)
     }
 
-    pub(super) fn configure(&self, argv: &mut Vec<String>, cli: &Client, live: bool) {
+    pub(super) fn configure(
+        &self,
+        argv: &mut Vec<String>,
+        cli: &Client,
+        live: bool,
+    ) -> Option<&Self> {
         if !live && cli.has_any(&["-p", "--profile", "--ignore-user-config"]) {
-            return;
+            return None;
         }
         let mut prefix = vec![];
-        if live || !cli.has_any(&["-m", "--model", "config:model"]) {
+        let model = live || !cli.has_any(&["-m", "--model", "config:model"]);
+        let effort = live || !cli.has_any(&["config:model_reasoning_effort"]);
+        if model {
             prefix.extend(["-m".to_owned(), self.model.clone()]);
         }
-        if let Some(effort) = &self.effort
-            && (live || !cli.has_any(&["config:model_reasoning_effort"]))
-        {
+        if effort && let Some(effort) = &self.effort {
             prefix.extend([
                 "-c".to_owned(),
                 format!("model_reasoning_effort={}", serde_json::json!(effort)),
             ]);
         }
         argv.splice(..0, prefix);
+        (model && effort).then_some(self)
     }
 }

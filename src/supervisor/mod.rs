@@ -33,6 +33,8 @@ struct ClientExit {
     unfinished: bool,
     limit: Option<Conversation>,
     missing_request: bool,
+    same_chat: bool,
+    verified: bool,
     choice: Option<model::Choice>,
 }
 
@@ -50,6 +52,7 @@ impl Launch<'_> {
         argv: Vec<String>,
         hud: &mut Status,
         mut naming: naming::Plan,
+        restored: Option<&model::Choice>,
     ) -> Result<ClientExit> {
         self.profile.link_config(self.app)?;
         let source = self.source.map(|r| r.id.as_str());
@@ -145,12 +148,22 @@ impl Launch<'_> {
             naming.apply(self, &watch, true);
         }
         let missing_request = !watch.saw_user && !watch.switched;
+        let mut selection = std::mem::take(&mut watch.selection);
+        let continuation = watch.continuation();
+        let same_chat =
+            missing_request || continuation.is_some() || (self.native && !watch.switched);
+        let verified = match restored {
+            Some(c) if !self.native && same_chat => selection.verify(c, continuation),
+            _ => true,
+        };
         Ok(ClientExit {
             code,
             unfinished: watch.work.active(),
             limit: if hit { watch.tracked } else { None },
             missing_request,
-            choice: watch.choice,
+            same_chat,
+            verified,
+            choice: selection.current(),
         })
     }
 }
@@ -311,15 +324,16 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
             native: native || batch.is_some(),
         };
         let mut argv = cli.with_defaults(argv, &app.config);
-        if let Some(choice) = &choice {
-            choice.configure(&mut argv, cli, live);
-        }
+        let restored = choice
+            .as_ref()
+            .and_then(|c| c.configure(&mut argv, cli, live));
         naming.configure(&mut argv, cli, profile, &cwd);
-        let result = client.run(argv, &mut hud, naming)?;
+        let result = client.run(argv, &mut hud, naming, restored)?;
         let Some(saved) = result.limit else {
             // Clear only a completed local full-screen chat, never an error,
             // cancellation, account handoff, inline transcript or batch job.
             if result.code == 0
+                && result.verified
                 && app.config.clean_exit
                 && hud.enabled
                 && !cli.remote()
@@ -352,8 +366,9 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         if let Some(current) = result.choice.filter(|_| use_choice) {
             choice = Some(current);
             live = true;
-        } else if source.as_ref().is_none_or(|s| s.id != saved.id) && !result.missing_request {
-            // A different conversation with no recorded preferences.
+        } else if !result.same_chat {
+            // A new chat in the TUI must not inherit a different chat's model.
+            // An immediate rejection of a continuation keeps any CLI overrides.
             choice = None;
             live = false;
         }

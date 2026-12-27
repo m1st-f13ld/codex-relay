@@ -1,6 +1,6 @@
 //! Match new events to the active, root CLI conversation in this directory.
 //! Never use a message string, an old limit, or a background task as a signal.
-use super::model::Choice;
+use super::model::Selection;
 use crate::{
     activity::{self, Lease},
     history, operations,
@@ -42,22 +42,13 @@ fn remember(locks: &Path, id: &str) -> Result<()> {
 #[derive(Default, Debug)]
 pub struct Events {
     pub limit: bool,
-    choice: Option<Choice>,
     pub user: bool,
     parent: Option<String>,
     pub turn: bool,
     pub resumed: bool,
 }
 impl Events {
-    fn add(&mut self, record: &Value, start: f64, work: &mut operations::Operations) {
-        if !record["timestamp"].is_null()
-            && !timestamp(&record["timestamp"]).is_some_and(|n| n >= start - 2.)
-        {
-            return;
-        }
-        if let Some(choice) = Choice::from_record(record) {
-            self.choice = Some(choice);
-        }
+    fn add(&mut self, record: &Value, work: &mut operations::Operations) {
         work.observe(record);
         if let Some((text, _)) = history::user_input(record) {
             if !self.user {
@@ -81,6 +72,7 @@ impl Events {
         start: f64,
         finished: bool,
         work: &mut operations::Operations,
+        mut observe: impl FnMut(&Value),
     ) -> io::Result<Self> {
         let mut log = sessions::open_log(path)?;
         log.seek(SeekFrom::Start(*offset))?;
@@ -96,8 +88,12 @@ impl Events {
                 break;
             }
             *offset += n as u64;
-            if let Ok(record) = serde_json::from_slice::<Value>(&buf) {
-                result.add(&record, start, work);
+            if let Ok(record) = serde_json::from_slice::<Value>(&buf)
+                && (record["timestamp"].is_null()
+                    || timestamp(&record["timestamp"]).is_some_and(|n| n >= start - 2.))
+            {
+                observe(&record);
+                result.add(&record, work);
             }
         }
         Ok(result)
@@ -132,12 +128,18 @@ pub struct Watch<'a> {
     pub tracked: Option<Conversation>,
     pub switched: bool,
     pub saw_user: bool,
-    pub choice: Option<Choice>,
-    pub fresh: bool,
+    pub selection: Selection,
+    fresh: bool,
     pub work: operations::Operations,
 }
 
 impl<'a> Watch<'a> {
+    pub fn continuation(&self) -> Option<&Conversation> {
+        let item = self.tracked.as_ref()?;
+        (self.fresh && !self.switched && item.parent.as_deref() == Some(self.source?))
+            .then_some(item)
+    }
+
     pub fn begin(
         profile: &'a Profile,
         cwd: &'a Path,
@@ -176,7 +178,7 @@ impl<'a> Watch<'a> {
             writer: false,
             switched: false,
             saw_user: false,
-            choice: None,
+            selection: Selection::default(),
             fresh: false,
             work: operations::Operations::default(),
         };
@@ -264,6 +266,7 @@ impl<'a> Watch<'a> {
                     self.start.max(newest - 0.5),
                     finished,
                     &mut operations::Operations::default(),
+                    |_| {},
                 )?;
                 if !events.turn {
                     continue;
@@ -299,7 +302,7 @@ impl<'a> Watch<'a> {
             self.tracked = Some(row);
             self.work = operations::Operations::default();
             self.saw_user = false;
-            self.choice = None;
+            self.selection = Selection::default();
             self.publish()?;
         }
         Ok(())
@@ -318,18 +321,16 @@ impl<'a> Watch<'a> {
         if m.len() == state.offset {
             return Ok(Events::default());
         }
-        let mut events = Events::read(
+        let events = Events::read(
             &item.path,
             &mut state.offset,
             self.start,
             finished,
             &mut self.work,
+            |record| self.selection.observe(record, &item.id),
         )?;
         if events.user && !self.saw_user && self.fresh {
             self.tracked.as_mut().unwrap().parent = events.parent.clone();
-        }
-        if events.choice.is_some() {
-            self.choice = events.choice.take();
         }
         self.saw_user |= events.user;
         Ok(events)

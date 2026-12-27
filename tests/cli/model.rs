@@ -4,6 +4,265 @@ fn context(model: &str, effort: &str) -> Value {
     json!({"type":"turn_context","payload":{"turn_id":"t1","model":model,"effort":effort}})
 }
 
+fn applied(id: &str, model: &str, effort: &str) -> Value {
+    json!({"type":"event_msg","payload":{
+        "type":"thread_settings_applied","thread_id":id,
+        "thread_settings":{"model":model,"reasoning_effort":effort}
+    }})
+}
+
+const ASTRA: &str = "gpt-6.3-astra";
+
+fn assert_choice(l: &Lab, account: &str, model: &str, effort: &str) {
+    let args = l.argv(account);
+    let flag = format!("model_reasoning_effort={effort:?}");
+    assert_eq!(&args[1..5], ["-m", model, "-c", &flag]);
+}
+
+#[test]
+fn changing_effort_during_an_answer_survives_two_switches() {
+    let l = Lab::new();
+    l.shared();
+    l.emit(
+        1,
+        SID1,
+        &[
+            meta(SID1, &l.web),
+            context(ASTRA, "low"),
+            applied(SID1, ASTRA, "low"),
+            user("first"),
+            applied(SID1, ASTRA, "medium"),
+            // Compaction can repeat the running turn, including its old effort.
+            context(ASTRA, "low"),
+            user("follow-up"),
+            denial(),
+        ],
+    );
+    l.emit(
+        2,
+        SID2,
+        &[
+            meta(SID2, &l.web),
+            context(ASTRA, "medium"),
+            applied(SID2, ASTRA, "medium"),
+            user(&format!("Continue session {SID1}")),
+            denial(),
+        ],
+    );
+    l.run_pinned("1", &["-c", "model_reasoning_effort=low"], 0);
+    assert_choice(&l, "2", ASTRA, "medium");
+    assert_choice(&l, "3", ASTRA, "medium");
+}
+
+#[test]
+fn applied_model_wins_when_the_next_request_is_rejected_before_its_context() {
+    let l = Lab::new();
+    l.shared();
+    conversation(&l, SID1, "persistent");
+    l.emit(
+        1,
+        SID1,
+        &[
+            applied(SID1, "new-model", "xhigh"),
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}),
+            user("next"),
+            denial(),
+        ],
+    );
+    l.run(&["resume", SID1], 0);
+    assert_choice(&l, "2", "new-model", "xhigh");
+}
+
+#[test]
+fn resume_reads_settings_without_a_new_message_and_checks_the_thread() {
+    let l = Lab::new();
+    l.shared();
+    let log = conversation(&l, SID1, "persistent");
+    let mut file = fs::OpenOptions::new().append(true).open(log).unwrap();
+    write!(file, "{}", records(&[
+        applied(SID1, ASTRA, "low"),
+        json!({"type":"response_item","payload":{"type":"function_call_output","output":"x".repeat(550_000)}}),
+        context(ASTRA, "persistent"),
+        applied(SID2, "unrelated", "high"),
+        applied(SID1, "--invalid", "high"),
+        user(&applied(SID1, "injected", "persistent").to_string()),
+    ])).unwrap();
+    write!(
+        file,
+        "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"thread_settings_applied\""
+    )
+    .unwrap();
+    l.run(&["resume", SID1], 0);
+    assert_choice(&l, "1", ASTRA, "low");
+    l.run_pinned("2", &["resume", SID1], 0);
+    assert_choice(&l, "2", ASTRA, "low");
+}
+
+#[test]
+fn an_exhausted_continuation_without_settings_keeps_the_transferred_choice() {
+    let l = Lab::new();
+    l.shared();
+    conversation(&l, SID1, "xhigh");
+    l.emit(
+        2,
+        SID2,
+        &[
+            meta(SID2, &l.web),
+            user(&format!("Continue session {SID1}")),
+            denial(),
+        ],
+    );
+    l.run_pinned("2", &["resume", SID1], 0);
+    let next = l.activity("launches").pop().unwrap();
+    assert_ne!(next, "2");
+    assert_choice(&l, &next, ASTRA, "xhigh");
+}
+
+#[test]
+fn a_partial_cli_override_survives_an_empty_continuation() {
+    let l = Lab::new();
+    l.shared();
+    conversation(&l, SID1, "low");
+    l.emit(
+        2,
+        SID2,
+        &[
+            meta(SID2, &l.web),
+            user(&format!("Continue session {SID1}")),
+            denial(),
+        ],
+    );
+    l.run_pinned(
+        "2",
+        &["resume", SID1, "-c", "model_reasoning_effort=medium"],
+        0,
+    );
+    let args = l.argv(&l.activity("launches")[1]);
+    assert_eq!(
+        &args[1..args.len() - 1],
+        ["-m", ASTRA, "-c", "model_reasoning_effort=medium"]
+    );
+}
+
+#[test]
+fn unexpected_startup_default_is_reported_and_does_not_spread() {
+    let l = Lab::new();
+    l.shared();
+    conversation(&l, SID1, "xhigh");
+    l.emit(
+        2,
+        SID2,
+        &[
+            meta(SID2, &l.web),
+            context(ASTRA, "persistent"),
+            applied(SID2, ASTRA, "persistent"),
+            user(&format!("Continue session {SID1}")),
+            denial(),
+        ],
+    );
+    let output = l.run_pinned("2", &["resume", SID1], 0);
+    assert!(output.contains("Relay requested gpt-6.3-astra (xhigh)"));
+    let launches = l.activity("launches");
+    assert_eq!(launches.len(), 2);
+    assert_choice(&l, &launches[1], ASTRA, "xhigh");
+    let recovery = l
+        .home
+        .join(format!(".config/codex-relay/restore/{SID2}.json"));
+    assert_eq!(
+        recovery.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!read(recovery).contains(SID1));
+
+    // A fresh invocation on the affected thread can recover too.
+    fs::remove_file(l.home.join("emit-2")).unwrap();
+    l.run_pinned("2", &["resume", SID2], 0);
+    assert_choice(&l, "2", ASTRA, "xhigh");
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(l.rollout(2, SID2))
+            .unwrap(),
+        "{}",
+        applied(SID2, ASTRA, "medium")
+    )
+    .unwrap();
+    l.run_pinned("2", &["resume", SID2], 0);
+    assert_choice(&l, "2", ASTRA, "medium");
+}
+
+#[test]
+fn new_choice_after_a_startup_mismatch_beats_the_original_request() {
+    let l = Lab::new();
+    l.shared();
+    conversation(&l, SID1, "low");
+    l.emit(
+        2,
+        SID2,
+        &[
+            meta(SID2, &l.web),
+            applied(SID2, ASTRA, "persistent"),
+            context(ASTRA, "persistent"),
+            user(&format!("Continue session {SID1}")),
+            applied(SID2, "changed", "medium"),
+            context(ASTRA, "persistent"),
+            denial(),
+        ],
+    );
+    l.run_pinned("2", &["resume", SID1], 0);
+    assert_choice(&l, &l.activity("launches")[1], "changed", "medium");
+    assert!(!l.home.join(".config/codex-relay/restore").exists());
+}
+
+#[test]
+fn settings_only_before_the_first_turn_are_scoped_to_the_current_thread() {
+    let l = Lab::new();
+    l.shared();
+    let mut nested = applied(SID1, ASTRA, "medium");
+    let settings = nested["payload"]["thread_settings"].take();
+    nested["payload"]["thread_settings"] = json!({"collaboration_mode":{"settings":settings}});
+    let mut stale = applied(SID1, ASTRA, "persistent");
+    stale["timestamp"] = json!("2020-01-01T00:00:00Z");
+    l.emit(
+        1,
+        SID1,
+        &[
+            meta(SID1, &l.web),
+            nested,
+            user("request"),
+            applied(SID1, ASTRA, "low\nother=true"),
+            applied(SID2, ASTRA, "high"),
+            stale,
+            denial(),
+        ],
+    );
+    l.run_pinned("1", &[], 0);
+    assert_choice(&l, "2", ASTRA, "medium");
+}
+
+#[test]
+fn one_time_effort_still_expires_when_only_settings_and_turn_start_were_logged() {
+    let l = Lab::new();
+    let path = conversation(&l, SID1, "persistent");
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(file, "{}", applied(SID1, ASTRA, "medium")).unwrap();
+    fs::create_dir(l.home.join(".config/codex-relay/next")).unwrap();
+    l.put(
+        &format!(".config/codex-relay/next/{SID1}.json"),
+        r#"{"turn_id":"t1","effort":"low"}"#,
+    );
+    l.run(&["resume", SID1], 0);
+    assert_choice(&l, "1", ASTRA, "low");
+    writeln!(
+        file,
+        "{}",
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}})
+    )
+    .unwrap();
+    l.run(&["resume", SID1], 0);
+    assert_choice(&l, "1", ASTRA, "medium");
+}
+
 fn conversation(l: &Lab, sid: &str, effort: &str) -> PathBuf {
     let path = l.log(1, sid, "chat", &l.web);
     fs::write(

@@ -110,14 +110,9 @@ impl Plan {
         else {
             return;
         };
-        let Some(row) = &watch.tracked else { return };
-        if !watch.fresh
-            || !watch.saw_user
-            || watch.switched
-            || row.parent.as_deref() != launch.source.map(|s| s.id.as_str())
-        {
+        let Some(row) = watch.continuation() else {
             return;
-        }
+        };
         // Wait for Codex's initial auto-title so it cannot race our rename.
         if !finished
             && since.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(12)
