@@ -272,3 +272,57 @@ fn a_new_tab_can_finish_restoration_for_an_older_relay() {
     assert_eq!(l.activity("transitions"), ["0"]);
     assert!(!l.locks.join(AUTO).exists());
 }
+
+#[test]
+fn battery_reserve_blocks_new_overrides_but_always_starts_codex() {
+    for reading in ["battery 10", "battery 5", "battery 0"] {
+        let l = setup();
+        let out = run(
+            command(&l, &[]).env("CODEX_NOSLEEP_FAKE_BATTERY", reading),
+            0,
+        );
+        assert!(out.contains("Normal sleep remains enabled"));
+        assert_eq!(l.activity("launches"), ["1"]);
+        run(
+            command(&l, &["nosleep", "on"]).env("CODEX_NOSLEEP_FAKE_BATTERY", reading),
+            1,
+        );
+        assert!(l.activity("transitions").is_empty());
+        assert!(!l.locks.join(AUTO).exists() && !l.locks.join(MANUAL).exists());
+    }
+}
+
+#[test]
+fn battery_above_reserve_and_ac_even_at_low_charge_protect_the_session() {
+    for reading in ["battery 11", "battery 100", "ac 9", "ac 0"] {
+        let l = setup();
+        run(
+            command(&l, &[]).env("CODEX_NOSLEEP_FAKE_BATTERY", reading),
+            0,
+        );
+        assert_eq!(l.activity("transitions"), ["1", "0"]);
+    }
+}
+
+#[test]
+fn battery_status_is_read_only_and_invalid_telemetry_cannot_trigger_sleep() {
+    let l = setup();
+    let status = |reading| {
+        run(
+            command(&l, &["nosleep"]).env("CODEX_NOSLEEP_FAKE_BATTERY", reading),
+            0,
+        )
+    };
+    assert!(status("battery 10").contains("battery (10%) · battery limit: 10%"));
+    assert!(status("ac 5").contains("AC (5%)"));
+    for invalid in ["battery -3", "battery 101", "ups 3", "unknown"] {
+        assert!(!status(invalid).contains("battery limit"));
+    }
+    l.put("state", "1");
+    run(
+        command(&l, &[]).env("CODEX_NOSLEEP_FAKE_BATTERY", "battery 5"),
+        0,
+    );
+    assert!(l.activity("transitions").is_empty());
+    assert_eq!(read(l.home.join("state")), "1");
+}

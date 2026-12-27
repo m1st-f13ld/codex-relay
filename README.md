@@ -327,13 +327,17 @@ If Relay’s `config.json` already sets `sandbox` or `approval`, remove those ov
 <details>
 <summary><strong>Sleep protection and manual window placement</strong></summary>
 
-`codex-relay nosleep` and `codex-relay nosleep status` show the current state. Use `codex-relay nosleep on` to keep the Mac awake with the lid closed. Manual protection stays active until you run `codex-relay nosleep off`.
+`codex-relay nosleep` shows the current state. On a MacBook it also shows the power source, charge, battery limit and restore authorization. Use `codex-relay nosleep on` for manual protection and `codex-relay nosleep off` to restore normal sleep.
 
 Only sessions launched with `codex-relay` count toward automatic sleep protection. Relay tries to restore normal sleep as the last protected tab closes. Each tab remembers its `auto_no_sleep` setting at launch. Tabs opened after you disable it do not extend protection.
 
-The system-wide `pmset` change may prompt for your macOS password. The display helper uses the built-in panel's brightness controls when macOS makes them available through the private DisplayServices framework.
+Sleep protection covers AC and battery power. For unattended use, enable both `auto_no_sleep` and `preauthorize_sleep_restore`. Check for `sleep restore: preauthorized` before leaving the Mac unattended. If an older session lacks authorization, run `codex-relay nosleep ensure-daemons` in Terminal while protection is active. The system-wide `pmset` change may prompt for your Mac password.
 
-With `preauthorize_sleep_restore`, Relay uses the authorization available when it first enables automatic protection. A single background `lockf` command waits for the lid watcher to exit, then runs `/usr/bin/pmset -a disablesleep 0`. This works across tabs without storing a password, renewing the sudo timeout or editing sudoers. If the watcher dies early, normal sleep may return early. If preauthorization fails or macOS still reports sleep disabled, Relay falls back to the usual restore and may request your password.
+At **10% or less on battery**, Relay leaves normal sleep enabled for new chats. A shared watcher checks the charge about every ten seconds and when the lid closes. At the limit it releases Relay's automatic or manual protection even with chats open. If the lid is still closed, it also requests immediate system sleep. With the lid open, macOS uses its usual idle timer. Other apps can still prevent idle sleep. Sleep pauses local work and can interrupt network connections. After reaching the limit, start another protected Relay session or use `codex-relay nosleep on` once power is connected or charge exceeds 10%.
+
+The watcher gives macOS time to turn off the display. If the built-in panel stays awake with the lid closed and no external monitor is online, Relay requests display sleep once. It leaves brightness and auto-brightness settings untouched.
+
+Manual protection and automatic protection with `preauthorize_sleep_restore` use a single background `lockf` command. When the watcher releases its lock or exits, that command runs `/usr/bin/pmset -a disablesleep 0`. Relay stores no password and makes no sudoers changes. If the watcher dies early, normal sleep may return early. Without preauthorization, unattended restoration depends on macOS allowing the command without a password. If it fails, use `codex-relay nosleep off` in Terminal.
 
 Relay leaves window positions and Spaces alone. The installer removes the legacy window helper link. Relay ignores the old `auto_tile` setting.
 

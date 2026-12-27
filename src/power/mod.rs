@@ -7,8 +7,7 @@ mod mac;
 mod watch;
 
 use crate::{
-    activity,
-    runtime::{self, Helper},
+    activity, runtime,
     ui::{self, status::Status},
 };
 use anyhow::{Context, Result, ensure};
@@ -17,7 +16,7 @@ use std::{
     io::{self, IsTerminal, Write},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{self, Command, Stdio},
+    process::{Command, Stdio},
     thread,
     time::Duration,
 };
@@ -25,7 +24,49 @@ use std::{
 const AUTO: &str = ".disablesleep-managed";
 const MANUAL: &str = ".disablesleep-manual";
 const LID: &str = ".nosleep-lidwatch.pid";
+const MONITOR: &str = ".nosleep-battery.pid";
 const CAFF: &str = ".nosleep-caffeinate.pid";
+const RESERVE: u8 = 10;
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+struct Battery {
+    on_battery: bool,
+    percent: u8,
+}
+impl Battery {
+    fn from_capacity(on_battery: bool, current: i32, full: i32) -> Option<Self> {
+        if full <= 0 || !(0..=full).contains(&current) {
+            return None;
+        }
+        Some(Self {
+            on_battery,
+            percent: (100 * i64::from(current) / i64::from(full)) as u8,
+        })
+    }
+    fn low(self) -> bool {
+        self.on_battery && self.percent <= RESERVE
+    }
+}
+
+fn battery() -> Option<Battery> {
+    if simulated() {
+        let data = env::var("CODEX_NOSLEEP_FAKE_BATTERY").ok()?;
+        let (source, level) = data.split_once(' ')?;
+        return Battery::from_capacity(
+            match source {
+                "battery" => true,
+                "ac" => false,
+                _ => return None,
+            },
+            level.parse().ok()?,
+            100,
+        );
+    }
+    #[cfg(target_os = "macos")]
+    return mac::battery();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
 
 fn simulated() -> bool {
     env::var_os("CODEX_NOSLEEP_FAKE_STATE").is_some()
@@ -156,20 +197,29 @@ fn daemon(locks: &Path, marker: &str) -> Option<i32> {
     known.then_some(pid)
 }
 
-fn ensure_daemon(locks: &Path, marker: &str, preauthorize: bool) -> Result<()> {
-    if simulated() || daemon(locks, marker).is_some() {
+fn ensure_watcher(locks: &Path, preauthorize: bool, mut hud: Option<&mut Status>) -> Result<()> {
+    if simulated() {
         return Ok(());
     }
-    let mut cmd = if marker == CAFF {
-        let mut c = Command::new("/usr/bin/caffeinate");
-        c.arg("-i");
-        c
-    } else {
-        let mut c = Command::new(env::current_exe()?);
-        c.args(["nosleep", "_watch-lid"])
-            .env("CODEX_NOSLEEP_LOCKS_DIR", locks);
-        c
-    };
+    if let Some(watcher) = daemon(locks, LID) {
+        // Never replace an armed watcher. Closing its descriptor would
+        // immediately cancel the other windows' sleep protection.
+        if deferred::armed(locks, watcher) {
+            ensure!(
+                pid(&locks.join(MONITOR)) == Some(watcher),
+                "An older Relay controls sleep. Close the last protected tab and reopen Relay to enable the battery limit."
+            );
+            return Ok(());
+        }
+        if !preauthorize && pid(&locks.join(MONITOR)) == Some(watcher) {
+            return Ok(());
+        }
+        // This also upgrades legacy watchers that only controlled brightness.
+        stop_daemon(locks, LID)?;
+    }
+    let mut cmd = Command::new(env::current_exe()?);
+    cmd.args(["nosleep", "_watch-lid"])
+        .env("CODEX_NOSLEEP_LOCKS_DIR", locks);
     // SAFETY: setsid and errno access are async-signal-safe after fork.
     unsafe {
         cmd.pre_exec(|| {
@@ -181,7 +231,7 @@ fn ensure_daemon(locks: &Path, marker: &str, preauthorize: bool) -> Result<()> {
         });
     }
     quiet(&mut cmd);
-    let waiter = if preauthorize && marker == LID {
+    let waiter = if preauthorize {
         deferred::gate(locks).ok().map(|(owner, waiter)| {
             cmd.stdin(owner);
             waiter
@@ -190,13 +240,28 @@ fn ensure_daemon(locks: &Path, marker: &str, preauthorize: bool) -> Result<()> {
         None
     };
     let mut child = cmd.spawn()?;
-    if let Err(e) = runtime::write_private(&locks.join(marker), child.id().to_string()) {
+    if let Err(e) = runtime::write_private(&locks.join(LID), child.id().to_string()) {
         runtime::terminate(&mut child, Duration::from_millis(300));
         return Err(e);
     }
+    runtime::write_private(&locks.join(MONITOR), child.id().to_string())?;
     if let Some(waiter) = waiter {
-        deferred::arm(locks, child.id(), waiter);
+        if deferred::arm(locks, child.id(), &waiter, false) {
+            return Ok(());
+        }
+        if can_prompt() && runtime::signal() == 0 {
+            if let Some(status) = hud.as_mut() {
+                status.close();
+            }
+            if deferred::arm(locks, child.id(), &waiter, true) {
+                return Ok(());
+            }
+        }
     }
+    ensure!(
+        !preauthorize,
+        "Automatic sleep restoration was not authorized. Check codex-relay nosleep status."
+    );
     Ok(())
 }
 
@@ -219,6 +284,9 @@ fn stop_daemon(locks: &Path, marker: &str) -> Result<()> {
         }
     }
     runtime::remove(&file)?;
+    if marker == LID {
+        runtime::remove(&locks.join(MONITOR))?;
+    }
     Ok(())
 }
 
@@ -258,16 +326,12 @@ fn restore(locks: &Path, can_prompt: bool) -> Result<()> {
     if enabled && !restored && !set(false, can_prompt, None) {
         if had_watcher {
             // Keep the existing display behavior if the fallback is cancelled.
-            let _ = ensure_daemon(locks, LID, false);
+            let _ = ensure_watcher(locks, false, None);
         }
         anyhow::bail!("Sleep protection is still active. Run codex-relay nosleep off.")
     }
     stop_daemon(locks, LID)?;
     stop_daemon(locks, CAFF)?;
-    #[cfg(target_os = "macos")]
-    if !simulated() {
-        watch::restore(locks);
-    }
     runtime::remove(&locks.join(MANUAL))?;
     runtime::remove(&locks.join(AUTO))?;
     Ok(())
@@ -294,7 +358,6 @@ fn ready_to_restore(locks: &Path) -> bool {
 }
 pub struct Session<'a> {
     locks: &'a Path,
-    assertion: Option<Helper>,
     pub clean_exit: bool,
 }
 impl<'a> Session<'a> {
@@ -309,7 +372,6 @@ impl<'a> Session<'a> {
         }
         Some(Self {
             locks,
-            assertion: None,
             clean_exit: false,
         })
     }
@@ -317,6 +379,11 @@ impl<'a> Session<'a> {
         let _guard = runtime::mutex(self.locks, ".power.lock")?;
         let enabled = state().context("Cannot read the current sleep setting.")?;
         if !enabled {
+            if battery().is_some_and(Battery::low) {
+                hud.close();
+                eprintln!("Normal sleep remains enabled at {RESERVE}% battery or below.");
+                return Ok(());
+            }
             if !can_prompt() {
                 return Ok(());
             }
@@ -325,15 +392,20 @@ impl<'a> Session<'a> {
                 mark(self.locks, AUTO, false)?;
             }
         }
-        let newly_managed = !enabled && !self.locks.join(MANUAL).exists();
-        ensure_daemon(self.locks, LID, newly_managed && preauthorize)
+        let manual = self.locks.join(MANUAL).exists();
+        let authorize = manual || (preauthorize && self.locks.join(AUTO).exists());
+        if let Err(err) = ensure_watcher(self.locks, authorize, Some(hud)) {
+            if !enabled {
+                // Do not leave a new system-wide override without its guard.
+                restore(self.locks, false)?;
+            }
+            return Err(err);
+        }
+        Ok(())
     }
     pub fn start(&mut self, hud: &mut Status, preauthorize: bool) {
-        if !simulated() {
-            let mut cmd = Command::new("/usr/bin/caffeinate");
-            cmd.args(["-i", "-w", &process::id().to_string()]);
-            self.assertion = quiet(&mut cmd).spawn().ok().map(Helper);
-        }
+        // SleepDisabled already covers idle sleep. A separate caffeinate
+        // per tab would outlive a low-battery restore while Codex is open.
         if let Err(err) = self.enable(hud, preauthorize) {
             hud.close();
             eprintln!("Could not set sleep protection: {err:#}");
@@ -354,7 +426,6 @@ impl<'a> Session<'a> {
 }
 impl Drop for Session<'_> {
     fn drop(&mut self) {
-        drop(self.assertion.take());
         if let Err(err) = self.finish() {
             eprintln!("{}", ui::clean(&format!("{err:#}")));
         }
@@ -407,20 +478,31 @@ fn report(locks: &Path) -> Result<()> {
     } else {
         names.join(", ")
     };
-    let caffeinate = if daemon(locks, CAFF).is_some() {
-        "on"
-    } else {
-        "off"
-    };
-    let watcher = if daemon(locks, LID).is_some() {
-        "active"
-    } else {
-        "off"
-    };
+    let watcher = daemon(locks, LID);
+    let display = if watcher.is_some() { "active" } else { "off" };
     writeln!(
         io::stdout(),
-        "   active codex-relay tabs: {count} ({sessions}) · bg caffeinate: {caffeinate} · lid display auto-off: {watcher}"
+        "   active codex-relay tabs: {count} ({sessions}) · lid display auto-off: {display}"
     )?;
+    if let Some(power) = battery() {
+        let source = if power.on_battery { "battery" } else { "AC" };
+        let guard = match watcher {
+            _ if mode == "external" => "inactive",
+            Some(id) if pid(&locks.join(MONITOR)) == Some(id) => {
+                if deferred::armed(locks, id) {
+                    "preauthorized"
+                } else {
+                    "not preauthorized"
+                }
+            }
+            _ => "inactive",
+        };
+        writeln!(
+            io::stdout(),
+            "   power: {source} ({}%) · battery limit: {RESERVE}% · sleep restore: {guard}",
+            power.percent
+        )?;
+    }
     Ok(())
 }
 
@@ -431,7 +513,11 @@ pub fn help() -> Result<i32> {
   codex-relay nosleep status   Show sleep settings and open windows
   codex-relay nosleep on       Keep the Mac awake with the lid closed
   codex-relay nosleep off      Restore normal sleep
+  codex-relay nosleep ensure-daemons   Attach the battery and display watcher
 
+On battery at {RESERVE}% or less, Relay tries to restore normal sleep. With the lid
+closed it also requests system sleep. On AC there is no battery limit.
+Check for 'sleep restore: preauthorized' before leaving the Mac unattended.
 Running codex-relay nosleep alone shows the current status."
     )?;
     Ok(0)
@@ -449,15 +535,23 @@ pub fn manage(base: &Path, args: &[String]) -> Result<i32> {
         "status" | "st" | "info" => report(&locks)?,
         "on" | "enable" | "start" => {
             let _guard = runtime::mutex(&locks, ".power.lock")?;
+            ensure!(
+                !battery().is_some_and(Battery::low),
+                "NoSleep is unavailable at {RESERVE}% battery or below. Connect power first."
+            );
             let was = state().context("Cannot read the current sleep setting.")?;
             ensure!(
                 was || set(true, can_prompt(), None),
                 "Could not enable closed-lid mode."
             );
+            if let Err(err) = ensure_watcher(&locks, true, None) {
+                if !was {
+                    restore(&locks, false)?;
+                }
+                return Err(err);
+            }
             mark(&locks, MANUAL, was)?;
             runtime::remove(&locks.join(AUTO))?;
-            ensure_daemon(&locks, CAFF, false)?;
-            ensure_daemon(&locks, LID, false)?;
             writeln!(
                 io::stdout(),
                 "☾  Manual sleep protection is active. Restore with codex-relay nosleep off."
@@ -474,8 +568,8 @@ pub fn manage(base: &Path, args: &[String]) -> Result<i32> {
                 active(),
                 "SleepDisabled = No. Enable first with codex-relay nosleep on."
             );
-            ensure_daemon(&locks, CAFF, false)?;
-            ensure_daemon(&locks, LID, false)?;
+            let owned = locks.join(AUTO).exists() || locks.join(MANUAL).exists();
+            ensure_watcher(&locks, owned, None)?;
             report(&locks)?;
         }
         #[cfg(target_os = "macos")]

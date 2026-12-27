@@ -1,160 +1,192 @@
-//! Separate process started only when lid protection is active. Sample the
-//! built-in panel while open to avoid saving a dimmed reading during closure.
-use super::{LID, mac, quiet, state};
+//! One watcher per Mac user. Leave brightness, dimming and screen locking to
+//! macOS. Ask for display sleep once if the lid closed over an awake panel.
+use super::{AUTO, Battery, CAFF, LID, MANUAL, MONITOR, battery, deferred, mac, state};
 use crate::runtime;
 use anyhow::Result;
 use std::{
-    collections::VecDeque,
-    fs,
+    fs::File,
     path::Path,
     process::{self, Command},
     thread,
     time::{Duration, Instant},
 };
 
-const BRIGHTNESS: &str = ".saved-brightness";
 #[derive(Default)]
-struct Readings(VecDeque<(Instant, f32)>);
-impl Readings {
-    fn add(&mut self, at: Instant, b: f32, lookback: Duration) {
-        if !b.is_finite() || !(0.03..=1.).contains(&b) {
-            return;
-        }
-        self.0.push_back((at, b));
-        let window = (lookback * 3).max(Duration::from_secs(8));
-        while self.0.len() > 1 && at.duration_since(self.0[0].0) > window {
-            self.0.pop_front();
-        }
-    }
-    fn before(&self, at: Instant, lookback: Duration) -> Option<f32> {
-        self.0
-            .iter()
-            .rev()
-            .find(|(time, _)| at.duration_since(*time) >= lookback)
-            .or_else(|| self.0.front())
-            .map(|(_, v)| *v)
-    }
+enum Display {
+    #[default]
+    Open,
+    Closed,
+    SentSleep,
+    Opening(Instant),
 }
-fn saved(dir: &Path) -> Option<f32> {
-    String::from_utf8(runtime::read_small(&dir.join(BRIGHTNESS), 80).ok()?)
-        .ok()?
-        .trim()
-        .parse::<f32>()
-        .ok()
-        .filter(|v| (0.0..=1.).contains(v))
+
+#[derive(Debug, PartialEq)]
+enum Action {
+    SleepDisplay,
+    WakeDisplay,
 }
-pub fn restore(dir: &Path) {
-    if let Some(v) = saved(dir)
-        && let Some(panel) = mac::displays().0
-        && !mac::asleep(panel)
-    {
-        if mac::brightness(panel).is_some_and(|b| b < v - 0.03) {
-            mac::set(panel, v);
-        }
-        let _ = runtime::remove(&dir.join(BRIGHTNESS));
+
+impl Display {
+    fn needs_panel(&self, closed: bool) -> bool {
+        matches!(
+            (self, closed),
+            (Self::Closed, true) | (Self::SentSleep | Self::Opening(_), false)
+        )
     }
-}
-fn dim(panel: Option<u32>, external: bool, may_dim: bool) {
-    if !external && !panel.is_some_and(mac::asleep) {
-        let _ = runtime::capture(
-            Command::new("/usr/bin/pmset").arg("displaysleepnow"),
-            Duration::from_secs(3),
-        );
-    }
-    if may_dim
-        && let Some(id) = panel
-        && !mac::asleep(id)
-        && mac::brightness(id).is_some_and(|b| b > 0.005)
-    {
-        mac::set(id, 0.);
-    }
-}
-fn wake(dir: &Path) {
-    if let Ok(mut child) =
-        quiet(Command::new("/usr/bin/caffeinate").args(["-u", "-t", "1"])).spawn()
-    {
-        let _ = child.wait();
-    }
-    let until = Instant::now() + Duration::from_secs(3);
-    while runtime::signal() == 0 && Instant::now() < until {
-        if let Some(id) = mac::displays().0
-            && !mac::asleep(id)
-        {
-            if let Some(value) = saved(dir) {
-                mac::set(id, value);
-                thread::sleep(Duration::from_millis(300));
-                mac::set(id, value);
-                let _ = runtime::remove(&dir.join(BRIGHTNESS));
+    fn update(&mut self, now: Instant, closed: bool, asleep: Option<bool>) -> Option<Action> {
+        use Display::*;
+        match (&*self, closed, asleep) {
+            // The first sample lets macOS handle the lid switch. Recheck the
+            // panel and the external display list before sending anything.
+            (Open | Opening(_), true, _) => *self = Closed,
+            (Closed, true, Some(false)) => {
+                *self = SentSleep;
+                return Some(Action::SleepDisplay);
             }
-            break;
+            (SentSleep, false, Some(true)) => *self = Opening(now),
+            (Opening(at), false, Some(true)) => {
+                if now.duration_since(*at) >= Duration::from_millis(600) {
+                    *self = Open;
+                    return Some(Action::WakeDisplay);
+                }
+            }
+            (_, false, _) => *self = Open,
+            _ => {}
         }
-        thread::sleep(Duration::from_millis(100));
+        None
     }
+}
+
+fn run_pmset(arg: &str) -> bool {
+    runtime::capture(
+        Command::new("/usr/bin/pmset").arg(arg),
+        Duration::from_secs(3),
+    )
+    .is_ok_and(|(code, _)| code == 0)
+}
+
+fn owned(dir: &Path) -> bool {
+    dir.join(AUTO).exists() || dir.join(MANUAL).exists()
+}
+
+fn request_sleep(low: bool, closed: Option<bool>, disabled: Option<bool>) -> bool {
+    low && closed == Some(true) && disabled == Some(false)
+}
+
+// The watcher cannot call the normal restore path (it would wait for itself).
+// Never block on a closing client that may already have asked us to exit.
+fn retire(
+    dir: &Path,
+    low: impl Fn() -> bool,
+    restore: impl FnOnce(i32) -> bool,
+    on_reserve: impl FnOnce(),
+) -> bool {
+    if !owned(dir) || (!low() && !super::ready_to_restore(dir)) {
+        return false;
+    }
+    let Ok(lock) = File::open(dir.join(".power.lock")) else {
+        return false;
+    };
+    let me = process::id() as i32;
+    if lock.try_lock().is_err() || super::pid(&dir.join(LID)) != Some(me) {
+        return false;
+    }
+    let cutoff = owned(dir) && low();
+    if !cutoff && !super::ready_to_restore(dir) {
+        return false;
+    }
+    // Release the already authorized command even with active clients at
+    // reserve. A failed restore leaves ownership intact for a later retry.
+    if !restore(me) {
+        return false;
+    }
+    let _ = runtime::remove(&dir.join(MONITOR));
+    let _ = runtime::remove(&dir.join(AUTO));
+    let _ = runtime::remove(&dir.join(MANUAL));
+    let _ = runtime::remove(&dir.join(LID));
+    if cutoff {
+        on_reserve();
+    }
+    true
+}
+
+fn check_power(dir: &Path) -> bool {
+    let low = || battery().is_some_and(Battery::low);
+    let restore = |me| {
+        if !deferred::unlock(dir, me) && state() != Some(false) && !super::toggle(false, false) {
+            return false;
+        }
+        let _ = super::stop_daemon(dir, CAFF); // legacy manual assertion
+        true
+    };
+    // The lid might have opened or the charger reconnected during sudo.
+    // With an open lid the normal macOS idle timer takes over.
+    retire(dir, low, restore, || {
+        if request_sleep(low(), mac::property(c"AppleClamshellState"), state()) {
+            run_pmset("sleepnow");
+        }
+    })
 }
 
 pub fn run(dir: &Path) -> Result<()> {
     let file = dir.join(LID);
-    // Wait for the parent to publish our PID. Only the registered process
-    // may touch this display. Do not take over someone else's watcher.
+    let me = Some(process::id() as i32);
     for _ in 0..20 {
-        if super::pid(&file) == Some(process::id() as i32) {
+        if super::pid(&file) == me {
             break;
         }
         thread::sleep(Duration::from_millis(50));
     }
     let poll = runtime::env_secs("CODEX_NOSLEEP_POLL_SEC", 0.4)
         .clamp(Duration::from_millis(100), Duration::from_secs(5));
-    let reassert = runtime::env_secs("CODEX_NOSLEEP_REASSERT_SEC", 1.6);
     let grace = runtime::env_secs("CODEX_NOSLEEP_AUTOEXIT_SEC", 5.);
-    let lookback = runtime::env_secs("CODEX_NOSLEEP_PRECLOSE_LOOKBACK_SEC", 2.5);
-    let mut samples = Readings::default();
-    let mut closed_at = None;
+    let mut display = Display::default();
     let mut disabled_at = None;
-    let mut check_clients = Instant::now() + Duration::from_secs(15);
-    while runtime::signal() == 0 && super::pid(&file) == Some(process::id() as i32) {
-        let at = Instant::now();
-        if at >= check_clients {
-            if super::deferred::recover(dir) {
-                break;
+    let mut next_check = Instant::now();
+    while runtime::signal() == 0 && super::pid(&file) == me {
+        let now = Instant::now();
+        let lid = mac::property(c"AppleClamshellState");
+        if now >= next_check || (lid == Some(true) && matches!(display, Display::Open)) {
+            if check_power(dir) {
+                return Ok(());
             }
-            check_clients = at + Duration::from_secs(15);
+            next_check = now + Duration::from_secs(10);
         }
-        if state() != Some(true) {
-            if disabled_at.get_or_insert(at).elapsed() >= grace {
-                break;
-            }
-            let _ = runtime::pause(poll);
-            continue;
-        }
-        disabled_at = None;
-        if let Some(closed) = mac::property(c"AppleClamshellState") {
-            let (panel, external) = mac::displays();
-            if closed {
-                if closed_at.is_none()
-                    && saved(dir).is_none()
-                    && let Some(v) = samples.before(at, lookback)
-                {
-                    let _ = runtime::write_private(&dir.join(BRIGHTNESS), format!("{v:.4}\n"));
+        match state() {
+            Some(true) => {
+                disabled_at = None;
+                if let Some(closed) = lid {
+                    let panel = display
+                        .needs_panel(closed)
+                        .then(mac::panel_asleep)
+                        .flatten();
+                    match display.update(now, closed, panel) {
+                        Some(Action::SleepDisplay) => {
+                            run_pmset("displaysleepnow");
+                        }
+                        Some(Action::WakeDisplay) => {
+                            let _ = runtime::capture(
+                                Command::new("/usr/bin/caffeinate").args(["-u", "-t", "1"]),
+                                Duration::from_secs(2),
+                            );
+                        }
+                        None => {}
+                    }
                 }
-                if closed_at.is_none_or(|t: Instant| t.elapsed() >= reassert) {
-                    dim(panel, external, saved(dir).is_some());
-                    closed_at = Some(at);
-                }
-            } else if closed_at.take().is_some() {
-                wake(dir);
-                samples = Readings::default();
-            } else if let Some(id) = panel
-                && !mac::asleep(id)
-                && let Some(v) = mac::brightness(id)
-            {
-                samples.add(at, v, lookback);
             }
+            Some(false) => {
+                if disabled_at.get_or_insert(now).elapsed() >= grace {
+                    break;
+                }
+            }
+            // A transient registry read failure must not release the gate.
+            None => disabled_at = None,
         }
-        let _ = runtime::pause(poll);
+        thread::sleep(poll);
     }
-    if super::pid(&file) == Some(process::id() as i32) {
-        restore(dir);
-        let _ = fs::remove_file(file);
+    if super::pid(&file) == me {
+        let _ = runtime::remove(&dir.join(MONITOR));
+        let _ = runtime::remove(&file);
     }
     Ok(())
 }
@@ -162,17 +194,140 @@ pub fn run(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::Cell, fs};
+
     #[test]
-    fn chooses_a_reading_from_before_the_lid_started_closing() {
-        let start = Instant::now();
-        let lag = Duration::from_millis(2500);
-        let mut samples = Readings::default();
-        for (i, v) in [0.4, 0.7, 0.3, 0.1, 0.0].into_iter().enumerate() {
-            samples.add(start + Duration::from_secs(i as u64), v, lag);
+    fn native_screen_sleep_and_external_displays_are_left_alone() {
+        for panel in [Some(true), None] {
+            let mut display = Display::default();
+            let now = Instant::now();
+            for closed in [false, true, true, true, false, false] {
+                assert_eq!(display.update(now, closed, panel), None);
+            }
         }
+    }
+
+    #[test]
+    fn one_fallback_per_close_and_no_synthetic_wake_if_macos_wakes_the_panel() {
+        let now = Instant::now();
+        let mut display = Display::default();
+        for _ in 0..2 {
+            assert_eq!(display.update(now, true, None), None);
+            assert_eq!(
+                display.update(now, true, Some(false)),
+                Some(Action::SleepDisplay)
+            );
+            assert_eq!(display.update(now, true, Some(false)), None);
+            assert_eq!(display.update(now, false, Some(true)), None);
+            assert_eq!(display.update(now, false, Some(false)), None);
+            assert_eq!(
+                display.update(now + Duration::from_secs(1), false, Some(true)),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn short_close_never_darkens_an_open_panel_and_delayed_wake_only_runs_once() {
+        let mut display = Display::default();
+        let now = Instant::now();
+        assert_eq!(display.update(now, true, None), None);
+        assert_eq!(display.update(now, false, Some(false)), None);
+        assert_eq!(display.update(now, true, None), None);
         assert_eq!(
-            samples.before(start + Duration::from_secs(4), lag),
-            Some(0.7)
+            display.update(now, true, Some(false)),
+            Some(Action::SleepDisplay)
         );
+        assert_eq!(display.update(now, false, Some(true)), None);
+        let later = now + Duration::from_secs(1);
+        assert_eq!(
+            display.update(later, false, Some(true)),
+            Some(Action::WakeDisplay)
+        );
+        assert_eq!(display.update(later, false, Some(true)), None);
+    }
+
+    #[test]
+    fn demand_sleep_requires_a_confirmed_restore_closed_lid_and_low_battery() {
+        for low in [true, false] {
+            for lid in [Some(true), Some(false), None] {
+                for disabled in [Some(true), Some(false), None] {
+                    assert_eq!(
+                        request_sleep(low, lid, disabled),
+                        matches!((low, lid, disabled), (true, Some(true), Some(false)))
+                    );
+                }
+            }
+        }
+    }
+
+    fn fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for file in [LID, MONITOR] {
+            fs::write(dir.path().join(file), process::id().to_string()).unwrap();
+        }
+        File::create(dir.path().join(".power.lock")).unwrap();
+        // The active window belongs to another process from the watcher's perspective.
+        fs::write(
+            dir.path().join("tab.json"),
+            serde_json::json!({
+                "account":"2", "pid":unsafe { libc::getppid() }, "power_active":true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn low_battery_releases_all_relay_modes_once_and_keeps_tabs_open() {
+        for marker in [AUTO, MANUAL] {
+            let temp = fixture();
+            let dir = temp.path();
+            fs::write(dir.join(marker), "active").unwrap();
+            let requested = Cell::new(false);
+            let reserve = || requested.set(true);
+            assert!(!retire(dir, || false, |_| panic!(), reserve));
+            let lock = runtime::mutex(dir, ".power.lock").unwrap();
+            assert!(!retire(dir, || true, |_| panic!(), reserve));
+            drop(lock);
+            assert!(!retire(dir, || true, |_| false, reserve));
+            assert!(dir.join(marker).exists() && dir.join(LID).exists());
+            assert!(!requested.get());
+            assert!(retire(dir, || true, |_| true, reserve));
+            assert!(requested.get());
+            assert!(dir.join("tab.json").exists());
+            for file in [marker, LID, MONITOR] {
+                assert!(!dir.join(file).exists());
+            }
+            assert!(!retire(dir, || true, |_| panic!(), || panic!()));
+        }
+    }
+
+    #[test]
+    fn reconnect_external_override_and_stale_watchers_never_force_sleep() {
+        let temp = fixture();
+        let dir = temp.path();
+        assert!(!retire(dir, || true, |_| panic!(), || panic!()));
+        fs::write(dir.join(AUTO), "auto").unwrap();
+        let low = Cell::new(true);
+        assert!(!retire(
+            dir,
+            || low.replace(false),
+            |_| panic!(),
+            || panic!()
+        ));
+        fs::remove_file(dir.join(LID)).unwrap();
+        assert!(!retire(dir, || true, |_| panic!(), || panic!()));
+    }
+
+    #[test]
+    fn last_client_restore_never_demands_sleep_at_normal_charge() {
+        let temp = fixture();
+        let dir = temp.path();
+        fs::write(dir.join(AUTO), "auto").unwrap();
+        fs::remove_file(dir.join("tab.json")).unwrap();
+        assert!(retire(dir, || false, |_| true, || panic!()));
+        assert!(!dir.join(AUTO).exists());
     }
 }

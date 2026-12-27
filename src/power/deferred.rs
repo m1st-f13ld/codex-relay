@@ -26,26 +26,41 @@ pub(super) fn gate(dir: &Path) -> io::Result<(File, File)> {
     Ok((owner, waiter))
 }
 
-pub(super) fn arm(dir: &Path, watcher: u32, waiter: File) {
+pub(super) fn arm(dir: &Path, watcher: u32, waiter: &File, prompt: bool) -> bool {
+    let Ok(input) = waiter.try_clone() else {
+        return false;
+    };
     let pending = dir.join(PENDING);
-    if super::simulated() || runtime::write_private(&pending, watcher.to_string()).is_err() {
-        return;
+    if super::simulated() {
+        return false;
     }
-    // No shell, password input, timestamp renewal or user-supplied arguments.
-    // sudo checks the current ticket now. lockf can only run this one pmset.
-    let ok = Command::new("/usr/bin/sudo")
-        .args(["-N", "-n", "-b", "--"])
+    // A visible pending marker means sudo accepted the command. Never
+    // publish it while the user is still considering a password prompt.
+    let Ok(marker) = runtime::stage_private(&pending, watcher.to_string()) else {
+        return false;
+    };
+    // No shell, timestamp renewal or user-supplied arguments.
+    // Only sudo handles the password. lockf can only run this one pmset.
+    let mut cmd = Command::new("/usr/bin/sudo");
+    if prompt {
+        // sudo reads /dev/tty. stdin must stay the anonymous gate descriptor.
+        cmd.args([
+            "-p",
+            "Mac password to authorize automatic sleep restoration: ",
+        ]);
+    } else {
+        cmd.arg("-n").stderr(Stdio::null());
+    }
+    let ok = cmd
+        .args(["-N", "-b", "--"])
         .args(LOCKF)
         .args(["/usr/bin/pmset", "-a", "disablesleep", "0"])
         .current_dir("/")
-        .stdin(waiter)
+        .stdin(input)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
-    if !ok {
-        let _ = runtime::remove(&pending);
-    }
+    ok && marker.persist(pending).is_ok()
 }
 
 pub(super) fn release(dir: &Path) -> anyhow::Result<bool> {
@@ -75,38 +90,23 @@ fn wait_for_restore() -> bool {
     false
 }
 
-// A forced quit may bypass every Session destructor. The watcher is the only
-// remaining owner of the lock in that case. Never wait on a closing client
-// that is itself waiting for this process, or release a manual assertion.
+pub(super) fn armed(dir: &Path, watcher: i32) -> bool {
+    super::pid(&dir.join(PENDING)) == Some(watcher)
+}
+
+// Only called inside the registered watcher while holding .power.lock.
+// One path covers both the last client disappearing and the battery limit.
 #[cfg(target_os = "macos")]
-pub(super) fn recover(dir: &Path) -> bool {
-    let pending = dir.join(PENDING);
-    let me = Some(std::process::id() as i32);
-    if super::pid(&pending) != me || !super::ready_to_restore(dir) {
+pub(super) fn unlock(dir: &Path, me: i32) -> bool {
+    if !armed(dir, me) {
         return false;
     }
-    let Ok(lock) = File::open(dir.join(".power.lock")) else {
-        return false;
-    };
-    if lock.try_lock().is_err()
-        || super::pid(&dir.join(super::LID)) != me
-        || super::pid(&pending) != me
-        || !super::ready_to_restore(dir)
-    {
-        return false;
-    }
-    // SAFETY: the registered watcher holds the anonymous file on stdin.
+    // SAFETY: the watcher inherited the anonymous file on stdin.
     if unsafe { libc::flock(libc::STDIN_FILENO, libc::LOCK_UN) } < 0 {
         return false;
     }
-    let _ = runtime::remove(&pending);
-    if !wait_for_restore() {
-        return false;
-    }
-    super::watch::restore(dir);
-    let _ = runtime::remove(&dir.join(super::AUTO));
-    let _ = runtime::remove(&dir.join(super::LID));
-    true
+    let _ = runtime::remove(&dir.join(PENDING));
+    wait_for_restore()
 }
 
 #[cfg(all(test, target_os = "macos"))]
