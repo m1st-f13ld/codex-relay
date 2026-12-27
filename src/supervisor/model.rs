@@ -19,12 +19,15 @@ pub(super) struct Choice {
 }
 
 fn token(value: &Value) -> Option<String> {
-    let s = value.as_str()?;
+    checked_token(value.as_str()?).map(str::to_owned)
+}
+
+fn checked_token(s: &str) -> Option<&str> {
     (s.len() <= 160
         && s.as_bytes().first()?.is_ascii_alphanumeric()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._:/+".contains(&b)))
-    .then(|| s.to_owned())
+    .then_some(s)
 }
 
 // Keep settings across polls. Compaction can repeat the old turn_context
@@ -82,8 +85,17 @@ impl Selection {
 
     // A receiving client can fall back to its own defaults. Don't propagate
     // that fallback to the next account. A later in-chat change still wins.
-    pub(super) fn verify(&mut self, expected: &Choice, item: Option<&Conversation>) -> bool {
+    pub(super) fn verify(&mut self, request: Requested<'_>, item: Option<&Conversation>) -> bool {
         let actual = self.first_turn.as_ref().or(self.first.as_ref());
+        // An old log may lack a model while the user specified just an
+        // effort. In that case accept the model the client actually chose.
+        let Some(model) = request.model.or_else(|| actual.map(|c| c.model.as_str())) else {
+            return true;
+        };
+        let expected = Choice {
+            model: model.to_owned(),
+            effort: request.effort.map(str::to_owned),
+        };
         let mismatch = actual.is_some_and(|c| !expected.matches(c));
         if let Some(first) = actual.filter(|_| mismatch) {
             eprintln!(
@@ -100,7 +112,11 @@ impl Selection {
             {
                 eprintln!("Relay could not save the requested settings for a later resume.");
             }
-            self.applied = Some(expected.clone());
+            // With no recorded settings the launcher can reuse the original
+            // flags verbatim. Only replace a recorded fallback here.
+            if self.first.is_some() {
+                self.applied = Some(expected);
+            }
         }
         !mismatch
     }
@@ -227,29 +243,54 @@ impl Choice {
         }
         Some(choice)
     }
+}
 
+// Keep the settings actually requested, including explicit CLI overrides.
+// A caller can specify either field independently of the saved conversation.
+pub(super) struct Requested<'a> {
+    model: Option<&'a str>,
+    effort: Option<&'a str>,
+}
+
+impl<'a> Requested<'a> {
     pub(super) fn configure(
-        &self,
+        saved: Option<&'a Choice>,
         argv: &mut Vec<String>,
-        cli: &Client,
+        cli: &'a Client,
         live: bool,
-    ) -> Option<&Self> {
+    ) -> Option<Self> {
         if !live && cli.has_any(&["-p", "--profile", "--ignore-user-config"]) {
             return None;
         }
         let mut prefix = vec![];
-        let model = live || !cli.has_any(&["-m", "--model", "config:model"]);
-        let effort = live || !cli.has_any(&["config:model_reasoning_effort"]);
-        if model {
-            prefix.extend(["-m".to_owned(), self.model.clone()]);
+        let mut model = cli.model_override.as_deref();
+        let mut effort = cli.effort_override.as_deref();
+        if let Some(choice) = saved
+            && (live || !cli.has_any(&["-m", "--model", "config:model"]))
+        {
+            model = Some(&choice.model);
+            prefix.extend(["-m".to_owned(), choice.model.clone()]);
         }
-        if effort && let Some(effort) = &self.effort {
+        if let Some(level) = saved.and_then(|c| c.effort.as_deref())
+            && (live || !cli.has_any(&["config:model_reasoning_effort"]))
+        {
+            effort = Some(level);
             prefix.extend([
                 "-c".to_owned(),
-                format!("model_reasoning_effort={}", serde_json::json!(effort)),
+                format!("model_reasoning_effort={}", serde_json::json!(level)),
             ]);
         }
         argv.splice(..0, prefix);
-        (model && effort).then_some(self)
+        // Preserve complex config values for Codex without trying to
+        // interpret them or writing a guessed recovery entry.
+        let model = match model {
+            Some(value) => Some(checked_token(value)?),
+            None => None,
+        };
+        let effort = match effort {
+            Some(value) => Some(checked_token(value)?),
+            None => None,
+        };
+        (model.is_some() || effort.is_some()).then_some(Self { model, effort })
     }
 }

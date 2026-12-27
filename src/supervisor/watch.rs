@@ -124,6 +124,7 @@ pub struct Watch<'a> {
     start: f64,
     files: HashMap<PathBuf, FileState>,
     ignored: HashSet<String>,
+    interactive: bool,
     writer: bool,
     pub tracked: Option<Conversation>,
     pub switched: bool,
@@ -147,6 +148,7 @@ impl<'a> Watch<'a> {
         lease: &'a Lease,
         source: Option<&'a str>,
         native: Option<&Conversation>,
+        interactive: bool,
     ) -> Result<Self> {
         let files: HashMap<_, _> = sessions::rollouts(&profile.dir, None, 0.)
             .into_iter()
@@ -174,6 +176,7 @@ impl<'a> Watch<'a> {
             start,
             files,
             ignored,
+            interactive,
             tracked,
             writer: false,
             switched: false,
@@ -237,6 +240,11 @@ impl<'a> Watch<'a> {
                 continue;
             };
             if dir != self.cwd || !sessions::matches_file(&path, &id) {
+                continue;
+            }
+            // A separate exec can have the newest log and a writer lock in
+            // this same project. An explicitly resumed exec is read directly.
+            if self.interactive && meta["source"] == "exec" {
                 continue;
             }
             let locked = blocked.get_or_insert_with(|| {

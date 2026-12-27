@@ -277,3 +277,97 @@ fn missing_saved_bytes_cannot_be_replaced_by_a_live_path_or_symlink() {
     assert_eq!(read(&child).matches("вложение недоступно").count(), 2);
     assert_eq!(fs::read_dir(child.parent().unwrap()).unwrap().count(), 2);
 }
+
+#[test]
+fn a_fork_without_a_byte_offset_does_not_import_later_parent_edits() {
+    let l = Lab::new();
+    l.shared();
+    let root = l.log(1, SID1, "Original", &l.web);
+    let mut child = meta(SID2, &l.web);
+    child["payload"]["forked_from_id"] = json!(SID1);
+    fs::write(
+        l.rollout(2, SID2),
+        records(&[child, user("Sample request"), user("Fork only")]),
+    )
+    .unwrap();
+    writeln!(
+        fs::OpenOptions::new().append(true).open(root).unwrap(),
+        "{}",
+        json!({"type":"event_msg","payload":{"type":"user_message",
+            "message":"LATER PARENT MESSAGE","images":["data:image/png;base64,dGVzdA=="]}})
+    )
+    .unwrap();
+    l.run_pinned("3", &["resume", SID2], 0);
+    let note = read(&l.notes()[0]);
+    assert!(
+        !l.notes()[0]
+            .with_file_name(format!("image-{SID1}-1.png"))
+            .exists()
+    );
+    assert!(
+        !note.contains("LATER PARENT MESSAGE")
+            && note.matches("Sample request").count() == 1
+            && note.contains("Fork only")
+            && note.contains("Точка ответвления не записана"),
+        "{note}"
+    );
+}
+
+#[test]
+fn an_unbounded_fork_cannot_reopen_a_parent_through_a_copied_link() {
+    let l = Lab::new();
+    l.shared();
+    l.log(1, SID1, "Original", &l.web);
+    let mut child = meta(SID2, &l.web);
+    child["payload"]["forked_from_id"] = json!(SID1);
+    let request = format!("Continue session {SID1}, only edit the test");
+    fs::write(l.rollout(2, SID2), records(&[child, user(&request)])).unwrap();
+    continue_from(&l, SID2, "3");
+    let note = read(&l.notes()[0]);
+    assert!(
+        note.contains(&request) && !note.contains("Sample request"),
+        "{note}"
+    );
+}
+
+#[test]
+fn an_unbounded_fork_can_still_use_a_frozen_relay_snapshot() {
+    let l = Lab::new();
+    l.shared();
+    let root = l.log(1, SID1, "Original", &l.web);
+    let prompt = continue_from(&l, SID1, "2");
+    let mut child = meta(SID3, &l.web);
+    child["payload"]["forked_from_id"] = json!(SID2);
+    fs::write(
+        l.rollout(2, SID3),
+        records(&[child, user(&prompt), user("CHILD_REQUEST")]),
+    )
+    .unwrap();
+    writeln!(
+        fs::OpenOptions::new().append(true).open(root).unwrap(),
+        "{}",
+        user("LATE_EDIT")
+    )
+    .unwrap();
+    continue_from(&l, SID3, "3");
+    let note = read(child_note(&l));
+    assert!(
+        note.contains("Sample request") && !note.contains("LATE_EDIT"),
+        "{note}"
+    );
+}
+
+#[test]
+fn an_empty_fork_without_a_boundary_cannot_launch_from_its_parent() {
+    let l = Lab::new();
+    l.shared();
+    l.log(1, SID1, "Original", &l.web);
+    let mut child = meta(SID2, &l.web);
+    child["payload"]["forked_from_id"] = json!(SID1);
+    fs::write(l.rollout(2, SID2), records(&[child])).unwrap();
+    assert!(
+        l.run_pinned("3", &["resume", SID2], 2)
+            .contains("empty history")
+    );
+    assert!(l.activity("launches").is_empty() && l.notes().is_empty());
+}

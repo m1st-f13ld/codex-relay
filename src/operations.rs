@@ -14,7 +14,7 @@ pub struct Operations {
     calls: HashMap<String, Tool>,
     processes: HashSet<u32>,
     commands: HashMap<String, Option<u32>>,
-    cells: HashSet<u32>,
+    cells: HashSet<CellId>,
     // A short process can finish before the enclosing tool returns its ID.
     finished: HashSet<u32>,
     after_limit: bool,
@@ -33,10 +33,41 @@ pub struct Summary {
     pub unknown: usize,
 }
 
+// Current code-mode IDs include a group (e.g. g3:12). A wait for g4:12
+// must not release g3:12 or the legacy numeric cell 12.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CellId {
+    Numeric(u32),
+    Grouped(u32, u32),
+}
+
+impl CellId {
+    fn parse(text: &str) -> Option<Self> {
+        let component = |s: &str| {
+            crate::config::digits(s)
+                .then(|| s.parse::<u32>().ok())
+                .flatten()
+        };
+        if let Some(rest) = text.strip_prefix('g') {
+            let (group, index) = rest.split_once(':')?;
+            Some(Self::Grouped(component(group)?, component(index)?))
+        } else {
+            component(text).map(Self::Numeric)
+        }
+    }
+
+    fn from_value(value: &Value) -> Option<Self> {
+        match value {
+            Value::String(s) => Self::parse(s),
+            _ => number(value).map(Self::Numeric),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Tool {
     Exec,
-    Wait(Option<u32>),
+    Wait(Option<CellId>),
     Shell,
     Stdin(Option<u32>),
     Other,
@@ -49,13 +80,13 @@ fn number(value: &Value) -> Option<u32> {
     }
 }
 
-fn argument(p: &Value, key: &str) -> Option<u32> {
+fn argument<T>(p: &Value, key: &str, parse: fn(&Value) -> Option<T>) -> Option<T> {
     let args = &p["arguments"];
     if let Some(text) = args.as_str() {
         let obj: Value = serde_json::from_str(text).ok()?;
-        number(&obj[key])
+        parse(&obj[key])
     } else {
-        number(&args[key])
+        parse(&args[key])
     }
 }
 
@@ -63,9 +94,9 @@ impl Tool {
     fn of(p: &Value) -> Self {
         match p["name"].as_str() {
             Some("exec") => Self::Exec,
-            Some("wait") => Self::Wait(argument(p, "cell_id")),
+            Some("wait") => Self::Wait(argument(p, "cell_id", CellId::from_value)),
             Some("exec_command" | "shell_command" | "shell") => Self::Shell,
-            Some("write_stdin") => Self::Stdin(argument(p, "session_id")),
+            Some("write_stdin") => Self::Stdin(argument(p, "session_id", number)),
             _ => Self::Other,
         }
     }
@@ -253,11 +284,11 @@ impl Operations {
                 .unwrap_or("");
             if index == 0 && matches!(tool, Tool::Exec | Tool::Wait(_)) {
                 let first = text.lines().next().unwrap_or_default();
-                if let Some(id) = first
-                    .strip_prefix("Script running with cell ID ")
-                    .and_then(|id| id.parse().ok())
-                {
-                    self.cells.insert(id);
+                if let Some(raw) = first.strip_prefix("Script running with cell ID ") {
+                    // A malformed running header is not a completion.
+                    if let Some(id) = CellId::parse(raw) {
+                        self.cells.insert(id);
+                    }
                 } else if let Tool::Wait(Some(id)) = tool {
                     self.cells.remove(&id);
                 }
@@ -445,6 +476,39 @@ mod tests {
     }
 
     #[test]
+    fn grouped_cell_waits_only_collect_their_own_result() {
+        let mut work = Operations::default();
+        for id in ["12", "g3:12", "g4:12"] {
+            work.observe(&call("exec", id, Value::Null));
+            work.observe(&output(
+                id,
+                json!(format!("Script running with cell ID {id}\n")),
+            ));
+        }
+        assert_eq!(work.pending(), 3);
+        for raw in [
+            "g3:12",
+            "g:12",
+            "g3:",
+            "g+3:13",
+            "g3:12:34",
+            "g3:4294967296",
+        ] {
+            work.observe(&call("wait", "again", json!({"cell_id":"g3:12"})));
+            work.observe(&output(
+                "again",
+                json!(format!("Script running with cell ID {raw}\n")),
+            ));
+            assert_eq!(work.pending(), 3, "{raw}");
+        }
+        for (id, left) in [("g4:12", 2), ("g4:12", 2), ("12", 1), ("g3:12", 0)] {
+            work.observe(&call("wait", "result", json!({"cell_id":id})));
+            work.observe(&output("result", json!("Script completed\n")));
+            assert_eq!(work.pending(), left);
+        }
+    }
+
+    #[test]
     fn code_mode_wait_can_yield_a_command_in_truncated_output() {
         let mut w = Operations::default();
         for (tool, id) in [("exec", "a"), ("wait", "b")] {
@@ -502,6 +566,15 @@ mod tests {
             ("exec", json!({"session_id":4294967296u64})),
             ("exec", json!({"output":fake})),
             ("exec", json!("transcript\n{\"session_id\":42}")),
+            (
+                "exec",
+                json!("Script completed\nOutput:\nScript running with cell ID g3:12"),
+            ),
+            ("exec", json!("Script running with cell ID g3:foo")),
+            (
+                "exec",
+                json!("Script running with cell ID g3:12 unrelated text"),
+            ),
         ] {
             w.observe(&call(tool, "call", Value::Null));
             w.observe(&output("call", content));

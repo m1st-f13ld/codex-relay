@@ -44,7 +44,7 @@ impl Plan {
         };
         // An ID lookup or a live limit event skips the picker. Resolve the
         // current chain and its latest part before naming the continuation.
-        let chain = sessions::browse(app, Some(&item.cwd), "")
+        let chain = sessions::browse(app, sessions::Scope::Folder(&item.cwd), &item.account)
             .ok()
             .and_then(|rows| {
                 rows.into_iter()

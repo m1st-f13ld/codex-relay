@@ -646,3 +646,148 @@ fn a_missing_image_path_does_not_swallow_a_picker_flag_or_separator() {
     }
     assert!(l.activity("probes").is_empty() && l.activity("launches").is_empty());
 }
+
+#[test]
+fn background_exec_does_not_replace_a_running_interactive_session() {
+    let l = Lab::new();
+    l.shared();
+    l.log(1, SID1, "Interactive session", &l.web);
+    let writer = l.profile(1).join("thread-writer-locks");
+    fs::create_dir_all(&writer).unwrap();
+    fs::write(writer.join(format!("{SID1}.lock")), "").unwrap();
+    let mut client = l.cmd(&["resume", SID1]).env("HOLD", "yes").spawn().unwrap();
+    wait_for(|| l.activity("launches") == ["1"]);
+    thread::sleep(Duration::from_millis(100));
+    fs::write(writer.join(format!("{SID2}.lock")), "").unwrap();
+    let mut job = meta(SID2, &l.web);
+    job["payload"]["source"] = json!("exec");
+    fs::write(
+        l.rollout(1, SID2),
+        records(&[job, user("UNRELATED EXEC TASK"), denial()]),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while l.activity("launches").len() < 2 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    l.put("release", "");
+    let status = client.wait().unwrap();
+    let exported = l
+        .notes()
+        .iter()
+        .any(|n| read(n).contains("UNRELATED EXEC TASK"));
+    assert_eq!(
+        (status.code(), l.activity("launches"), exported),
+        (Some(0), vec!["1".to_owned()], false)
+    );
+}
+
+#[test]
+fn an_independent_exec_limit_does_not_close_a_private_chat() {
+    let l = Lab::new();
+    l.log(1, SID1, "Interactive session", &l.web);
+    let mut job = meta(SID2, &l.web);
+    job["payload"]["source"] = json!("exec");
+    l.emit(1, SID2, &[job, user("Background work"), denial()]);
+    l.run(&["resume", SID1], 0);
+    assert_eq!(l.activity("launches"), ["1"]);
+    assert!(l.notes().is_empty());
+}
+
+#[test]
+fn monitoring_keeps_the_selected_chat_even_when_an_exec_log_is_newer() {
+    for selected_exec in [false, true] {
+        let l = Lab::new();
+        l.shared();
+        let mut selected = meta(SID1, &l.web);
+        if selected_exec {
+            selected["payload"]["source"] = json!("exec");
+        }
+        let log = l.rollout(1, SID1);
+        fs::write(&log, records(&[selected, user("Selected task")])).unwrap();
+        let mut client = l.cmd(&["resume", SID1]).env("HOLD", "yes").spawn().unwrap();
+        wait_for(|| l.activity("launches") == ["1"]);
+        drain::append(&l, denial());
+        let mut job = meta(SID2, &l.web);
+        job["payload"]["source"] = json!("exec");
+        let other = l.rollout(1, SID2);
+        fs::write(&other, records(&[job, user("Other task")])).unwrap();
+        fs::File::open(other)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(1))
+            .unwrap();
+        l.put("release", "");
+        assert!(client.wait().unwrap().success());
+        assert_eq!(l.activity("launches"), ["1", "2"]);
+        let note = read(&l.notes()[0]);
+        assert!(note.contains("Selected task") && !note.contains("Other task"));
+    }
+}
+
+#[test]
+fn pinned_id_prefers_the_copy_on_that_profile() {
+    let l = Lab::new();
+    let older = l.log(2, SID1, "Task", &l.web);
+    fs::File::open(older)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    l.log(1, SID1, "Task", &l.web);
+    l.run_pinned("2", &["resume", "Task"], 0);
+    l.run_pinned("2", &["resume", SID1], 0);
+    l.shared();
+    l.run_pinned("2", &["resume", SID1], 0);
+    assert_eq!(&l.argv("2")[1..], ["resume", SID1]);
+    l.run(&["resume", SID1], 0);
+    assert_eq!(l.activity("launches"), ["2", "2", "2", "1"]);
+    assert!(l.notes().is_empty());
+    l.lock("1", json!({"session_id":SID1}));
+    assert!(
+        l.run_pinned("2", &["resume", SID1], 2)
+            .contains("already open")
+    );
+    assert_eq!(l.activity("launches").len(), 4);
+}
+
+#[test]
+fn cd_and_last_should_not_select_a_chat_which_cd_will_reject() {
+    let l = Lab::new();
+    let root = l.log(1, SID1, "Shared title", &l.web);
+    fs::File::open(root)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    let sub = l.web.join("sub");
+    fs::create_dir(&sub).unwrap();
+    l.log(2, SID2, "Shared title", &sub);
+    l.run(&["-C", ".", "resume", "--last"], 0);
+    l.run(&["--cd=.", "resume", "Shared title"], 0);
+    assert_eq!(l.activity("launches"), ["1", "1"]);
+    assert_eq!(l.argv("1").last().unwrap(), SID1);
+    l.run(&["resume", "--last"], 0);
+    assert_eq!(l.argv("2"), [sub.to_str().unwrap(), "resume", SID2]);
+}
+
+#[test]
+fn explicit_cd_filters_before_deduplicating_ids_and_choosing_profiles() {
+    let l = Lab::new();
+    let sub = l.web.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let root = l.log(1, SID1, "Root", &l.web);
+    fs::File::open(root)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    l.log(2, SID1, "Nested", &sub);
+    l.log(2, SID2, "Only nested", &sub);
+    for key in ["Only nested", SID2] {
+        l.run(&["-C", ".", "resume", key], 2);
+    }
+    l.run_pinned("2", &["-C", ".", "resume", "--last"], 2);
+    assert!(l.activity("probes").is_empty());
+    for key in ["Root", SID1, "--last"] {
+        l.run(&["-C", ".", "resume", key], 0);
+        assert_eq!(l.argv("1").last().unwrap(), SID1);
+    }
+    assert_eq!(l.activity("launches"), ["1", "1", "1"]);
+}

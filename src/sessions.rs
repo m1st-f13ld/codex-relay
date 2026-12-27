@@ -270,11 +270,23 @@ pub fn rollouts(profile: &Path, lookup: Option<&str>, since: f64) -> Vec<(PathBu
     found
 }
 
-pub fn list(
-    catalog: &[Profile],
-    project: Option<&Path>,
-    lookup: Option<&str>,
-) -> Vec<Conversation> {
+#[derive(Clone, Copy)]
+pub enum Scope<'a> {
+    All,
+    Tree(&'a Path),
+    Folder(&'a Path),
+}
+impl Scope<'_> {
+    fn includes(self, cwd: &Path) -> bool {
+        match self {
+            Self::All => true,
+            Self::Tree(root) => cwd.starts_with(root),
+            Self::Folder(dir) => cwd == dir,
+        }
+    }
+}
+
+pub fn list(catalog: &[Profile], scope: Scope<'_>, lookup: Option<&str>) -> Vec<Conversation> {
     let mut rows = vec![];
     for profile in catalog {
         let start = rows.len();
@@ -292,7 +304,7 @@ pub fn list(
             else {
                 continue;
             };
-            if !matches_file(&path, &id) || project.is_some_and(|p| !cwd.starts_with(p)) {
+            if !matches_file(&path, &id) || !scope.includes(&cwd) {
                 continue;
             }
             let mut versions = names.remove(&id).unwrap_or_default();
@@ -327,8 +339,8 @@ pub fn list(
     rows
 }
 
-pub fn browse(app: &App, project: Option<&Path>, pin: &str) -> Result<Vec<Conversation>> {
-    let mut rows = list(&app.catalog()?, project, None);
+pub fn browse(app: &App, scope: Scope<'_>, pin: &str) -> Result<Vec<Conversation>> {
+    let mut rows = list(&app.catalog()?, scope, None);
     // A pinned account limits the displayed rows, not the search for ancestors.
     // For duplicated logs prefer the pinned copy, otherwise the freshest one.
     let pinned: HashSet<_> = rows
@@ -352,7 +364,14 @@ pub fn request(app: &App, local: &Local, cli: &Client) -> Result<Option<Conversa
         invalid!("Quote the extra resume request as one message.")
     }
     let folder = cli.cd.as_deref().unwrap_or(&local.folder);
-    let scope = (!cli.keys.contains("--all")).then_some(folder);
+    // A native -C fixes the destination directory. Apply that constraint
+    // before resolving duplicate IDs, titles or the most recent chat.
+    let project = (!cli.keys.contains("--all")).then_some(folder);
+    let scope = match project {
+        None => Scope::All,
+        Some(dir) if cli.cd.is_some() => Scope::Folder(dir),
+        Some(dir) => Scope::Tree(dir),
+    };
     let load = || {
         let mut rows = browse(app, scope, &local.pin)?;
         // Filter after assigning chain numbers. Direct lookups and history
@@ -364,10 +383,19 @@ pub fn request(app: &App, local: &Local, cli: &Client) -> Result<Option<Conversa
     };
     let item = if let Some(identity) = cli.identity() {
         let mut rows = if let Some(id) = cli.id() {
-            let dir = scope.filter(|_| local.explicit || cli.cd.is_some());
-            let mut lookup = list(&app.catalog()?, dir, Some(&id));
+            let by_id = if local.explicit || cli.cd.is_some() {
+                scope
+            } else {
+                Scope::All
+            };
+            let mut lookup = list(&app.catalog()?, by_id, Some(&id));
+            // The list is newest first. Prefer a copy on the requested
+            // profile, while retaining the usual transfer path if absent.
+            if let Some(i) = lookup.iter().position(|row| row.account == local.pin) {
+                lookup.swap(0, i);
+            }
             lookup.truncate(1);
-            if lookup.is_empty() && dir.is_some() {
+            if lookup.is_empty() && !matches!(by_id, Scope::All) {
                 invalid!(
                     "Conversation {} was not found in {}. Check the ID or open it from its own project.",
                     &id[..8],
@@ -391,7 +419,7 @@ pub fn request(app: &App, local: &Local, cli: &Client) -> Result<Option<Conversa
         };
         row
     } else {
-        let Some(row) = ui::picker::pick(app, scope, load)? else {
+        let Some(row) = ui::picker::pick(app, project, load)? else {
             return Ok(None);
         };
         row

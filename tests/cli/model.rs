@@ -557,3 +557,122 @@ fn explicit_local_provider_keeps_its_original_flags() {
         ["--oss", "--model=local", "--local-provider=ollama"]
     );
 }
+
+#[test]
+fn partial_override_still_checks_the_receiving_client() {
+    for (flags, model, effort) in [
+        (vec!["-c", "model_reasoning_effort=medium"], ASTRA, "medium"),
+        (vec!["--model=custom"], "custom", "low"),
+        (
+            vec![
+                "--config=model='custom'",
+                "-c",
+                r#"model_reasoning_effort="medium""#,
+            ],
+            "custom",
+            "medium",
+        ),
+    ] {
+        let l = Lab::new();
+        l.shared();
+        conversation(&l, SID1, "low");
+        l.emit(
+            2,
+            SID2,
+            &[
+                meta(SID2, &l.web),
+                context("fallback", "high"),
+                applied(SID2, "fallback", "high"),
+                user(&format!("Continue session {SID1}")),
+                denial(),
+            ],
+        );
+        let out = l.run_pinned("2", &[&["resume", SID1][..], &flags].concat(), 0);
+        assert!(out.contains("Relay requested"), "{out}");
+        assert_choice(&l, &l.activity("launches")[1], model, effort);
+        fs::remove_file(l.home.join("emit-2")).unwrap();
+        l.run_pinned("2", &["resume", SID2], 0);
+        assert_choice(&l, "2", model, effort);
+    }
+}
+
+#[test]
+fn a_continuation_from_a_log_without_settings_checks_explicit_flags() {
+    for (flags, model, effort) in [
+        (vec!["-cmodel_reasoning_effort='low'"], "received", "low"),
+        (
+            vec!["-mcustom", "--config=model_reasoning_effort=medium"],
+            "custom",
+            "medium",
+        ),
+    ] {
+        let l = Lab::new();
+        l.shared();
+        l.log(1, SID1, "Old chat", &l.web);
+        l.emit(
+            2,
+            SID2,
+            &[
+                meta(SID2, &l.web),
+                context("received", "high"),
+                user(&format!("Continue session {SID1}")),
+                denial(),
+            ],
+        );
+        let out = l.run_pinned("2", &[&["resume", SID1][..], &flags].concat(), 0);
+        assert!(out.contains("Relay requested"), "{out}");
+        assert_choice(&l, &l.activity("launches")[1], model, effort);
+    }
+}
+
+#[test]
+fn a_later_selection_supersedes_an_explicit_effort_after_a_mismatch() {
+    let l = Lab::new();
+    l.shared();
+    conversation(&l, SID1, "low");
+    l.emit(
+        2,
+        SID2,
+        &[
+            meta(SID2, &l.web),
+            context("fallback", "high"),
+            user(&format!("Continue session {SID1}")),
+            applied(SID2, "changed", "xhigh"),
+            denial(),
+        ],
+    );
+    let out = l.run_pinned(
+        "2",
+        &["resume", SID1, "-c", "model_reasoning_effort=medium"],
+        0,
+    );
+    assert!(out.contains("Relay requested"), "{out}");
+    assert_choice(&l, &l.activity("launches")[1], "changed", "xhigh");
+    assert!(!l.home.join(".config/codex-relay/restore").exists());
+}
+
+#[test]
+fn config_profiles_and_providers_do_not_force_a_recovery_choice() {
+    for option in [
+        "-pwork",
+        "--ignore-user-config",
+        "--oss",
+        "--config=model_provider=custom",
+    ] {
+        let l = Lab::new();
+        l.shared();
+        conversation(&l, SID1, "low");
+        l.emit(
+            2,
+            SID2,
+            &[
+                meta(SID2, &l.web),
+                context("profile-model", "high"),
+                user(&format!("Continue session {SID1}")),
+            ],
+        );
+        let out = l.run_pinned("2", &["resume", SID1, option], 0);
+        assert!(!out.contains("Relay requested"), "{out}");
+        assert!(!l.home.join(".config/codex-relay/restore").exists());
+    }
+}

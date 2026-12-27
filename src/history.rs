@@ -60,6 +60,7 @@ struct Document {
     turns: Vec<Turn>,
     images: messages::Images,
     parent: Option<Parent>,
+    missing_fork_boundary: bool,
     skipped: usize,
     work: operations::Summary,
 }
@@ -79,7 +80,7 @@ fn synthetic(text: &str) -> bool {
 
 // Match only a Relay wrapper, not arbitrary text that happens to start with
 // a session ID. A user's additional request survives every subsequent hop.
-fn unwrap_prompt(turns: &mut Vec<Turn>) -> Option<Parent> {
+fn unwrap_prompt(turns: &mut Vec<Turn>, require_snapshot: bool) -> Option<Parent> {
     static ATTACHMENTS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(?:\[Image #\d+: [^\]\n]+\]\s*)+").unwrap());
     let i = turns.iter().position(|t| t.role == Role::User)?;
@@ -95,7 +96,7 @@ fn unwrap_prompt(turns: &mut Vec<Turn>) -> Option<Parent> {
     if !synthetic(start) {
         // A hand-written continuation may include instructions of its own.
         // Follow the session link and retain the entire request verbatim.
-        return Some(Parent {
+        return (!require_snapshot).then_some(Parent {
             id,
             ..Parent::default()
         });
@@ -104,6 +105,9 @@ fn unwrap_prompt(turns: &mut Vec<Turn>) -> Option<Parent> {
         .split_once("(диалог: ")
         .and_then(|(_, s)| s.rsplit_once(", лог: "))
         .map(|(path, _)| PathBuf::from(path));
+    if require_snapshot && !snapshot.as_deref().is_some_and(Path::is_absolute) {
+        return None;
+    }
     if extra.trim().is_empty() && images.is_empty() {
         turns.remove(i);
     } else {
@@ -133,15 +137,10 @@ fn parent_of(meta: &Value, turns: &mut Vec<Turn>) -> Result<Option<Parent>> {
             ..Parent::default()
         }));
     }
-    Ok(unwrap_prompt(turns).or_else(|| {
-        meta["forked_from_id"]
-            .as_str()
-            .filter(|s| sessions::is_id(s))
-            .map(|s| Parent {
-                id: s.to_ascii_lowercase(),
-                ..Parent::default()
-            })
-    }))
+    // An older fork may already contain its inherited turns. Neither a
+    // parent ID nor a copied request establishes a boundary. Only a Relay
+    // snapshot can supply one here. prepare() validates it before use.
+    Ok(unwrap_prompt(turns, !meta["forked_from_id"].is_null()))
 }
 
 // An archived profile is never reactivated or scanned. A previously created
@@ -260,6 +259,8 @@ fn parse(
     }
     let (mut turns, images) = messages.finish()?;
     let parent = parent_of(&meta, &mut turns)?;
+    let missing_fork_boundary =
+        parent.is_none() && meta["history_base"].is_null() && !meta["forked_from_id"].is_null();
     Ok(Some(Document {
         boundary: Boundary { id, end, revision },
         path: item.path.clone(),
@@ -267,6 +268,7 @@ fn parse(
         turns,
         images,
         parent,
+        missing_fork_boundary,
         skipped,
         work: work.summary(),
     }))
@@ -332,9 +334,9 @@ pub fn prepare<'a>(
             && saved.as_ref().and_then(|s| s.source(&link.id)).is_none();
         let older = (!unavailable)
             .then(|| {
-                sessions::list(&catalog, Some(&item.cwd), Some(&link.id))
+                sessions::list(&catalog, sessions::Scope::Folder(&item.cwd), Some(&link.id))
                     .into_iter()
-                    .find(|r| r.cwd == item.cwd)
+                    .next()
             })
             .flatten();
         let Some(older) = older else {
@@ -373,6 +375,7 @@ pub fn prepare<'a>(
     let mut failed = 0;
     let mut unknown = 0;
     let mut references = vec![];
+    let missing_fork_boundary = chain.iter().any(|doc| doc.missing_fork_boundary);
     for doc in chain.into_iter().rev() {
         for (file, path) in doc.images {
             file.persist(path)?;
@@ -392,6 +395,9 @@ pub fn prepare<'a>(
     }
     header.push('\n');
     header += &warning;
+    if missing_fork_boundary {
+        header += "Точка ответвления не записана. Использованы сообщения из самой ветки. Ранняя история может быть неполной.\n\n";
+    }
     if skipped > 0 {
         header += &format!(
             "Нечитаемых или слишком больших записей журнала — {skipped}. История может быть неполной. Сверь сведения с проектом.\n\n"

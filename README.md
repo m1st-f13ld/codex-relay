@@ -116,7 +116,9 @@ To archive an additional profile, close its windows and run `codex-relay account
 
 Run `codex-relay resume` in a project folder or its parent. It searches all enabled profiles in that folder and its subfolders. Add `--all` to include every folder. The original `codex resume --all` does the same for your current Codex profile.
 
-From a parent folder, the picker shows the project beside each chat and opens the original working directory. To browse a specific project from elsewhere, use `codex-relay -C ~/Projects/website resume`.
+From a parent folder, the picker shows the project beside each chat and opens the original working directory. To search only one directory, use `codex-relay -C ~/Projects/website resume`. With `-C`, the picker, `--last`, titles and IDs all use that exact directory.
+
+If multiple profiles contain the same chat ID, `codex-relay --account 2 resume <ID>` prefers the copy on profile 2. Without a profile selection, Relay uses the most recently modified matching copy.
 
 The picker and `codex-relay resume --last` skip `exec` jobs by default, even with `--all`. Add `--include-non-interactive` to include those jobs. You can still open a specific job by ID or unique title.
 
@@ -148,7 +150,7 @@ Relay skips the hint if you pass `--profile` or already have `developer_instruct
 
 ### What happens during a switch
 
-With `share_history` enabled, Relay can switch profiles after a usage limit. The new chat gets messages Codex recorded before the switch, including follow-ups rejected by the limit. Unsent drafts stay out of the transcript.
+With `share_history` enabled, Relay can switch profiles after a usage limit. An independent `exec` job in the same folder cannot trigger a switch in your interactive chat. The new chat gets messages Codex recorded before the switch, including follow-ups rejected by the limit. Unsent drafts stay out of the transcript.
 
 Once the wait ends, Relay checks profiles and prepares the transcript. A spinner and a title such as `⠹ codex-relay · 2 → 3 · web` show the transfer. The disk collapses only when the next chat is ready to launch. Relay restores the previous title and leaves subsequent updates to Codex.
 
@@ -195,7 +197,9 @@ A normal resume opens the original conversation on its own profile with the same
 
 Relay collects user messages, replies and progress updates from linked sessions in the same working directory. It merges duplicate records of each message and saves available images alongside the transcript. If a previous log is unavailable, Relay checks the linked local snapshot for a matching session ID and working directory. The note flags gaps in the history.
 
-Relay saves each log's ID, byte offset and checksum in `sources-v1.json`. A continuation inherits the conversation as it stood at handoff. Later messages stay in the original thread. Until the next turn begins, Relay can still pick up results for commands already in progress. If the index is missing or the recorded prefix has changed, Relay links to the matching saved transcript. Native Codex forks use the recorded fork point.
+Relay saves each log's ID, byte offset and checksum in `sources-v1.json`. A continuation inherits the conversation as it stood at handoff. Later messages stay in the original thread. Until the next turn begins, Relay can still pick up results for commands already in progress. If the index is missing or the recorded prefix has changed, Relay links to the matching saved transcript.
+
+Native Codex forks use the recorded fork point. When a fork has only a parent ID, Relay keeps the messages stored in the fork and warns that earlier history may be incomplete. A verified Relay snapshot can still supply earlier messages.
 
 On subsequent transfers, Relay uses the image embedded in the message or the saved copy. If both are missing, Relay marks the attachment unavailable. It never substitutes a new file at the old clipboard path.
 
@@ -238,7 +242,7 @@ When a continuation closes or hits another limit, Relay checks the first recorde
 <details>
 <summary><strong>Override the model or effort for one chat</strong></summary>
 
-Explicit `-m` and `-c model_reasoning_effort=low` options take precedence for their respective fields when opening a chat. A later in-chat selection applies to subsequent transfers. Codex chooses the initial settings for an explicit config profile or `--ignore-user-config`. Explicit providers and `--oss` keep their original flags.
+Explicit `-m` and `-c model_reasoning_effort=low` options take precedence for their respective fields when opening a chat. Relay checks these overrides together with any settings restored from the conversation. A later in-chat selection applies to subsequent transfers. Codex chooses the initial settings for an explicit config profile or `--ignore-user-config`. Explicit providers and `--oss` keep their original flags.
 
 To set effort for one chat’s next resume, create `~/.config/codex-relay/next/<thread-id>.json` containing `{"turn_id":"<last-turn-id>","effort":"low"}`. The file stops applying after the next recorded turn. An open window finishes its current response with the existing settings.
 

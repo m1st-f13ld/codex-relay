@@ -26,7 +26,7 @@ pub(super) fn end(id: &str, success: bool) -> Value {
     }}})
 }
 
-fn script(cell: u32, wait: bool, finished: bool) -> [Value; 2] {
+fn script(cell: impl std::fmt::Display, wait: bool, finished: bool) -> [Value; 2] {
     let id = format!("private-{cell}-{wait}-{finished}");
     let call = if wait {
         json!({"type":"function_call","name":"wait","call_id":id,
@@ -344,4 +344,29 @@ fn later_handoffs_only_learn_results_of_previously_running_commands() {
             case != "success"
         );
     }
+}
+
+#[test]
+fn grouped_cell_ids_keep_the_wait_and_warnings() {
+    let l = Lab::new();
+    l.shared();
+    let mut data = vec![meta(SID1, &l.web), user("Check output")];
+    data.extend(script("g3:12", false, false));
+    data.push(denial());
+    l.emit(1, SID1, &data);
+    l.put("interrupt-1", "");
+    let out = run(
+        l.cmd(&[])
+            .env("CODEX_RELAY_MAX_DRAIN_SEC", "4")
+            .env("CODEX_RELAY_CONFIRM_SEC", "0.8"),
+        0,
+    );
+    assert!(out.contains("for result confirmation"), "{out}");
+    assert!(read(&l.notes()[0]).contains("без подтверждённого завершения — 1"));
+    assert!(
+        l.argv("2")
+            .last()
+            .unwrap()
+            .contains("перед повторным запуском")
+    );
 }

@@ -45,6 +45,7 @@ struct Launch<'a> {
     cwd: &'a Path,
     source: Option<&'a Conversation>,
     native: bool,
+    interactive: bool,
 }
 impl Launch<'_> {
     fn run(
@@ -52,7 +53,7 @@ impl Launch<'_> {
         argv: Vec<String>,
         hud: &mut Status,
         mut naming: naming::Plan,
-        restored: Option<&model::Choice>,
+        requested: Option<model::Requested<'_>>,
     ) -> Result<ClientExit> {
         self.profile.link_config(self.app)?;
         let source = self.source.map(|r| r.id.as_str());
@@ -64,6 +65,7 @@ impl Launch<'_> {
             self.lease,
             source,
             self.source.filter(|_| self.native),
+            self.interactive,
         )?;
         let mut cmd = Command::new(&self.app.binary);
         self.profile.configure(&mut cmd);
@@ -152,7 +154,7 @@ impl Launch<'_> {
         let continuation = watch.continuation();
         let same_chat =
             missing_request || continuation.is_some() || (self.native && !watch.switched);
-        let verified = match restored {
+        let verified = match requested {
             Some(c) if !self.native && same_chat => selection.verify(c, continuation),
             _ => true,
         };
@@ -322,13 +324,16 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
             cwd: &cwd,
             source: source.as_ref().or(batch.as_ref()),
             native: native || batch.is_some(),
+            interactive,
         };
         let mut argv = cli.with_defaults(argv, &app.config);
-        let restored = choice
-            .as_ref()
-            .and_then(|c| c.configure(&mut argv, cli, live));
+        let requested = if use_choice && source.is_some() {
+            model::Requested::configure(choice.as_ref(), &mut argv, cli, live)
+        } else {
+            None
+        };
         naming.configure(&mut argv, cli, profile, &cwd);
-        let result = client.run(argv, &mut hud, naming, restored)?;
+        let result = client.run(argv, &mut hud, naming, requested)?;
         let Some(saved) = result.limit else {
             // Clear only a completed local full-screen chat, never an error,
             // cancellation, account handoff, inline transcript or batch job.

@@ -155,6 +155,20 @@ const SWITCHES: &[&str] = &[
 ];
 const PICKER: &[&str] = &["--last", "--all", "--include-non-interactive"];
 
+// For comparison only. Preserve the original Codex arguments, including
+// quoting. The model verifier accepts only simple tokens.
+fn override_value(raw: &str) -> Option<String> {
+    let (_, value) = raw.split_once('=')?;
+    let value = value.trim();
+    let unquote = |q| value.strip_prefix(q)?.strip_suffix(q);
+    Some(
+        unquote('"')
+            .or_else(|| unquote('\''))
+            .unwrap_or(value)
+            .to_owned(),
+    )
+}
+
 #[derive(Default, Debug)]
 pub struct Client {
     pub argv: Vec<String>,
@@ -166,6 +180,8 @@ pub struct Client {
     // Indices in flags, never in native argv or in an image/prompt.
     model_flags: Vec<std::ops::Range<usize>>,
     effort_flags: Vec<std::ops::Range<usize>>,
+    pub model_override: Option<String>,
+    pub effort_override: Option<String>,
     pub image_flags: Vec<String>,
     pub requests: Vec<String>,
     exec_args: Vec<usize>,
@@ -245,8 +261,14 @@ impl Client {
                         let setting = matches!(key, "-c" | "--config")
                             .then(|| raw.split('=').next().unwrap().trim());
                         if matches!(key, "-m" | "--model") || setting == Some("model") {
+                            c.model_override = if setting.is_some() {
+                                override_value(raw)
+                            } else {
+                                Some(raw.to_owned())
+                            };
                             c.model_flags.push(span);
                         } else if setting == Some("model_reasoning_effort") {
+                            c.effort_override = override_value(raw);
                             c.effort_flags.push(span);
                         }
                         c.flags.extend_from_slice(&pair)

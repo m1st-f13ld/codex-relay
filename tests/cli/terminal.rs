@@ -772,6 +772,25 @@ fn open_rows_are_visible_but_cannot_be_selected() {
     assert!(l.activity("probes").is_empty());
 }
 #[test]
+fn picker_with_explicit_cd_only_offers_chats_it_can_open() {
+    let l = Lab::new();
+    l.log(1, SID1, "Root chat", &l.web);
+    let nested = l.web.join("nested");
+    fs::create_dir(&nested).unwrap();
+    l.log(2, SID2, "Nested chat", &nested);
+    let mut p = Pty::start(
+        l.cmd(&["-C", "website", "resume"])
+            .current_dir(l.home.join("Projects")),
+    );
+    let frame = p.until("q quit");
+    assert!(frame.contains("Root chat") && !frame.contains("Nested chat"));
+    assert!(l.activity("probes").is_empty());
+    p.key("\r");
+    p.finish(0);
+    assert_eq!(l.argv("1").last().unwrap(), SID1);
+}
+
+#[test]
 fn parent_folder_picker_finds_projects_and_restores_the_saved_subdirectory() {
     let l = Lab::new();
     let projects = l.home.join("Projects");
