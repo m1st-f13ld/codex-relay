@@ -73,7 +73,7 @@ fn inspect(
         } else {
             probe::hints(app, catalog, inventory).and_then(|hints| {
                 request
-                    .ranked(&hints, &omit, now())
+                    .ranked(&hints.results, &omit, now())
                     .first()
                     .map(|r| r.name().to_owned())
             })
@@ -90,7 +90,7 @@ fn inspect(
         }
     }
     if catalog.iter().any(|p| !omit.contains(&p.name)) {
-        let mut collected = probe::collect(app, catalog, &omit, true, &cancel, |_| {});
+        let mut collected = probe::collect(app, catalog, &omit, true, &cancel);
         if let Some(i) = checked {
             collected[i] = rows.swap_remove(i);
         }
@@ -108,7 +108,14 @@ fn inspect(
             .take(3)
             .collect();
         if !retry.is_empty() {
-            probe::refresh(&app.binary, &mut rows, &retry, true, &cancel, |_| {});
+            probe::refresh(
+                &app.binary,
+                &mut rows,
+                &retry,
+                probe::Pass::Quick,
+                &cancel,
+                |_| {},
+            );
         }
     }
     rows

@@ -26,6 +26,70 @@ const CYAN: u8 = 36;
 const RED: u8 = 31;
 const GREEN: u8 = 32;
 const YELLOW: u8 = 33;
+const RETRY_DELAYS: [u64; 4] = [2, 5, 10, 20];
+
+// Only the renderer sees old percentages. Neither occupancy nor the launch
+// cache can use these values to mark a failed check as ready.
+#[derive(Default)]
+struct Refresh {
+    previous: Option<probe::Cache>,
+    remaining: usize,
+    stalled: usize,
+    running: bool,
+    next: Option<Instant>,
+}
+impl Refresh {
+    fn pending(&self) -> bool {
+        self.running || self.next.is_some()
+    }
+    fn finish(&mut self, rows: &[Row]) {
+        self.running = false;
+        let remaining = rows.iter().filter(|r| r.status.retry()).count();
+        // A flaky link may still deliver a few answers per pass. Only
+        // consecutive passes without progress consume the retry budget.
+        self.stalled = if remaining > 0 && remaining == self.remaining {
+            self.stalled + 1
+        } else {
+            0
+        };
+        self.remaining = remaining;
+        self.next = RETRY_DELAYS
+            .get(self.stalled)
+            .filter(|_| remaining > 0)
+            .map(|&delay| Instant::now() + Duration::from_secs(delay));
+    }
+    fn message(&self) -> String {
+        if let Some(next) = self.next {
+            let seconds = next
+                .saturating_duration_since(Instant::now())
+                .as_secs_f32()
+                .ceil() as u64;
+            format!("Retrying in {seconds}s")
+        } else {
+            "Retrying…".into()
+        }
+    }
+    fn previous(&self, index: usize, row: &Row, ts: f64) -> Option<(&Row, String)> {
+        let cache = self.previous.as_ref()?;
+        let old = cache.results.get(index)?;
+        if !(row.status == State::Checking || row.status.retry())
+            || row.primary.is_some()
+            || row.secondary.is_some()
+            || !(0.0..=probe::CACHE_SECONDS).contains(&(ts - cache.ts))
+            || old.profile != row.profile
+            || !(old.verified() || old.status.limited())
+            || old.primary.is_none() && old.secondary.is_none()
+            || [old.primary, old.secondary]
+                .into_iter()
+                .flatten()
+                .any(|w| w.reset().is_some_and(|reset| reset <= ts))
+        {
+            return None;
+        }
+        let checked = DateTime::from_timestamp(cache.ts as i64, 0)?.with_timezone(&Local);
+        Some((old, checked.format("%H:%M:%S").to_string()))
+    }
+}
 
 fn paint(s: &str, style: u8, color: bool) -> String {
     if color && style > 0 && !s.trim().is_empty() {
@@ -63,6 +127,16 @@ struct Period {
     tint: u8,
 }
 impl Period {
+    fn previous(window: Option<Window>) -> Self {
+        Self {
+            left: window.map_or_else(
+                || "-".into(),
+                |w| format!("~{}%", 100 - w.used_percent as u8),
+            ),
+            tint: DIM,
+            ..Self::default()
+        }
+    }
     fn new(window: Option<Window>, week: bool, ts: f64) -> Self {
         let mut p = Self {
             left: "-".into(),
@@ -138,7 +212,7 @@ struct Account {
     note: String,
 }
 impl Account {
-    fn new(row: &Row, live: &Availability, ts: f64) -> Self {
+    fn new(row: &Row, live: &Availability, ts: f64, retrying: bool) -> Self {
         let name = row.name();
         let busy = live.busy.get(name);
         let (status, tint) = if busy.is_some() {
@@ -155,15 +229,21 @@ impl Account {
                 State::Limit => ("LIMIT", RED),
                 State::Login => ("SIGN IN", RED),
                 State::Api => ("API KEY", DIM),
-                _ => ("NO DATA", RED),
+                _ if retrying && row.status.retry() => ("RETRYING", CYAN),
+                State::Network => ("NETWORK", YELLOW),
+                State::Timeout => ("TIMEOUT", YELLOW),
+                _ => ("UNVERIFIED", DIM),
             }
         };
         let note = match row.status {
             State::Login => format!("Sign in with codex-relay account login {name}"),
             State::Api => "API key profile. Subscription limits do not apply.".into(),
-            State::Timeout => "The limit check timed out. Try again.".into(),
-            State::Error => "Could not fetch rate limits. Try again.".into(),
-            State::Unknown => "No usage data returned. Try again.".into(),
+            State::Checking => "Checking limits…".into(),
+            _ if retrying && row.status.retry() => "Checking limits again automatically.".into(),
+            State::Network => "Connection interrupted. Press r to retry.".into(),
+            State::Timeout => "The limit check timed out. Press r to retry.".into(),
+            State::Error => "Could not fetch rate limits. Press r to retry.".into(),
+            State::Unknown => "Limits could not be verified. Press r to retry.".into(),
             State::HourLimit => "5-hour limit reached.".into(),
             State::WeekLimit => "Weekly limit reached.".into(),
             State::Limit => "Usage limit reached.".into(),
@@ -306,11 +386,26 @@ struct View {
     rows: Vec<Account>,
     footer: Vec<String>,
     pending: bool,
+    unresolved: bool,
     color: bool,
 }
 impl View {
-    fn new(rows: &[Row], live: &Availability, ts: f64, color: bool) -> Self {
-        let accounts: Vec<_> = rows.iter().map(|r| Account::new(r, live, ts)).collect();
+    fn new(rows: &[Row], live: &Availability, ts: f64, color: bool, refresh: &Refresh) -> Self {
+        let mut previous = None;
+        let accounts: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let mut account = Account::new(r, live, ts, refresh.pending());
+                if let Some((old, time)) = refresh.previous(i, r, ts) {
+                    account.short = Period::previous(old.primary);
+                    account.week = Period::previous(old.secondary);
+                    account.note.push_str(&format!(" ~ last known at {time}."));
+                    previous = Some(time);
+                }
+                account
+            })
+            .collect();
         let errors: Vec<_> = rows
             .iter()
             .filter(|r| r.status.retry())
@@ -321,12 +416,18 @@ impl View {
         if pending > 0 {
             footer.push(format!(
                 "Checking accounts…  {}/{}",
-                rows.len() - pending,
+                rows.len() - pending - errors.len(),
                 rows.len()
             ));
         } else {
             let mut info = vec![live.ready.first().map_or_else(
-                || "No ready accounts".to_owned(),
+                || {
+                    if refresh.pending() && !errors.is_empty() {
+                        "Checking accounts…".to_owned()
+                    } else {
+                        "No ready accounts".to_owned()
+                    }
+                },
                 |name| format!("Next → {name}"),
             )];
             if !live.current.is_empty() {
@@ -347,13 +448,25 @@ impl View {
             }
             footer.push(info.join("  ·  "));
             if !errors.is_empty() {
-                footer.push(format!("Limits unavailable for {}", errors.join(", ")));
+                let label = if refresh.pending() {
+                    refresh.message()
+                } else {
+                    "Limits not confirmed  ·  r to retry".into()
+                };
+                footer.push(format!("{label}  ·  {}", errors.join(", ")));
             }
+        }
+        if let Some(time) = previous {
+            footer
+                .last_mut()
+                .unwrap()
+                .push_str(&format!("  ·  ~ last known at {time}"));
         }
         Self {
             rows: accounts,
             footer,
-            pending: pending > 0,
+            pending: pending > 0 || (refresh.pending() && !errors.is_empty()),
+            unresolved: !errors.is_empty(),
             color,
         }
     }
@@ -439,10 +552,15 @@ impl View {
     }
     fn frame(&self, width: usize, height: usize, c: &Cursor, age: u64) -> Vec<String> {
         let current = &self.rows[c.index];
+        let action = if self.unresolved {
+            "r retry  R all"
+        } else {
+            "r refresh"
+        };
         let (mut title, mut help) = if c.detail {
             (
                 format!("Account {}", current.id.trim_start_matches('*')),
-                "↑↓ accounts   Enter back   r refresh   q quit".to_owned(),
+                format!("↑↓ accounts   Enter back   {action}   q quit"),
             )
         } else {
             let tabs = if c.accounts {
@@ -459,7 +577,7 @@ impl View {
             };
             (
                 format!("{tabs}   ·   {} profiles", self.rows.len()),
-                format!("Tab switch  ↑↓ select  Enter details  {toggle}r refresh  q quit"),
+                format!("Tab switch  ↑↓ select  Enter details  {toggle}{action}  q quit"),
             )
         };
         if !self.pending {
@@ -476,13 +594,14 @@ impl View {
             }
         }
         if help.width() > width {
+            let action = if self.unresolved { "r retry" } else { action };
             help = if c.detail {
-                "↑↓  Enter back  r refresh  q quit".into()
+                format!("↑↓  Enter back  {action}  q quit")
             } else if c.accounts {
-                "Tab  ↑↓  Enter  r refresh  q quit".into()
+                format!("Tab  ↑↓  Enter  {action}  q quit")
             } else {
                 format!(
-                    "Tab  ↑↓  Enter  w {}  r refresh  q quit",
+                    "Tab  ↑↓  Enter  w {}  {action}  q quit",
                     if c.dates { "timers" } else { "dates" }
                 )
             };
@@ -531,7 +650,9 @@ impl View {
                     }
                     out.push(paint(
                         &clip(msg, width),
-                        if i > 0 {
+                        if i > 0 && self.pending {
+                            CYAN
+                        } else if i > 0 {
                             YELLOW
                         } else if self.pending {
                             DIM
@@ -577,31 +698,86 @@ fn browse(app: &App) -> Result<()> {
         let worker = scope.spawn(move || -> Result<()> {
             let mut reload = true;
             let mut rows = vec![];
+            let mut inventory = None;
+            let mut checks = Refresh::default();
             let mut checked = Instant::now();
             let mut external = activity::Busy::new();
             let mut expires = checked;
             while !probe::cancelled(stop) {
                 let catalog = app.catalog()?;
                 ensure!(!catalog.is_empty(), "No profiles found.");
+                let stamp = probe::Inventory::get(app, &catalog);
+                reload |= inventory.as_ref() != Some(&stamp);
                 if reload || expires <= Instant::now() {
                     external = activity::outside(app, &catalog, false)?;
                     expires = Instant::now() + Duration::from_secs(5);
                 }
-                let send = |data: &[Row], when: Instant| {
-                    let _ = tx.send((data.to_vec(), live(app, data, &external), when));
+                let send = |data: &[Row], checks: &Refresh, when: Instant| {
+                    let view = View::new(
+                        data,
+                        &live(app, data, &external),
+                        now(),
+                        super::color(),
+                        checks,
+                    );
+                    let _ = tx.send((view, when));
                 };
-                if reload {
-                    rows = probe::collect(app, &catalog, &HashSet::new(), false, stop, |chunk| {
-                        send(chunk, Instant::now())
+                if reload || checks.next.is_some_and(|at| at <= Instant::now()) {
+                    let (pass, indices): (_, Vec<_>) = if reload {
+                        checks = Refresh {
+                            previous: probe::hints(app, &catalog, &stamp),
+                            ..Refresh::default()
+                        };
+                        rows = catalog
+                            .iter()
+                            .cloned()
+                            .map(|p| Row::new(p, State::Checking))
+                            .collect();
+                        (probe::Pass::List, (0..rows.len()).collect())
+                    } else {
+                        checks.next = None;
+                        let failed = rows
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, r)| r.status.retry().then_some(i))
+                            .collect();
+                        (probe::Pass::Retry, failed)
+                    };
+                    checks.running = true;
+                    send(&rows, &checks, checked);
+                    probe::refresh(&app.binary, &mut rows, &indices, pass, stop, |chunk| {
+                        send(chunk, &checks, checked)
                     });
-                    checked = Instant::now();
+                    if probe::cancelled(stop) {
+                        break;
+                    }
+                    checks.finish(&rows);
+                    // Keep completed checks even if the user quits during backoff.
+                    // A late retry must not renew the age of earlier results.
+                    if reload {
+                        checked = Instant::now();
+                    }
+                    let _ = probe::cache(app, &stamp, &rows, checked);
+                    inventory = Some(stamp);
                 }
                 if probe::cancelled(stop) {
                     break;
                 }
-                send(&rows, checked);
-                reload = match refresh.recv_timeout(Duration::from_secs(1)) {
-                    Ok(()) => true,
+                send(&rows, &checks, checked);
+                let delay = checks.next.map_or(Duration::from_secs(1), |at| {
+                    at.saturating_duration_since(Instant::now())
+                        .min(Duration::from_secs(1))
+                });
+                reload = match refresh.recv_timeout(delay) {
+                    Ok(false) => {
+                        if checks.remaining > 0 {
+                            checks.stalled = 0;
+                            checks.remaining = 0;
+                            checks.next = Some(Instant::now());
+                        }
+                        false
+                    }
+                    Ok(true) => true,
                     Err(mpsc::RecvTimeoutError::Timeout) => false,
                     Err(_) => break,
                 };
@@ -613,8 +789,7 @@ fn browse(app: &App) -> Result<()> {
             let mut view: Option<(View, Instant)> = None;
             loop {
                 runtime::check()?;
-                while let Ok((data, activity, checked)) = rx.try_recv() {
-                    let new = View::new(&data, &activity, now(), super::color());
+                while let Ok((new, checked)) = rx.try_recv() {
                     if let Some((old, _)) = &view {
                         let selected = old.rows[cursor.index].id.trim_start_matches('*');
                         cursor.index = new
@@ -641,8 +816,10 @@ fn browse(app: &App) -> Result<()> {
                 match key {
                     Key::Char('q' | 'Q') | Key::Cancel => break,
                     Key::Esc if !cursor.detail => break,
-                    Key::Char('r') => {
-                        let _ = request.try_send(());
+                    Key::Char(c @ ('r' | 'R')) => {
+                        // A queued retry must not restart a successful scan.
+                        let all = c == 'R' || view.as_ref().is_none_or(|(v, _)| !v.unresolved);
+                        let _ = request.try_send(all);
                     }
                     _ => {
                         if let Some((v, _)) = &view {
@@ -671,11 +848,16 @@ pub fn show(app: &App) -> Result<i32> {
             &HashSet::new(),
             false,
             &AtomicBool::new(false),
-            |_| {},
         );
         runtime::check()?;
         let external = activity::outside(app, &catalog, false)?;
-        let view = View::new(&rows, &live(app, &rows, &external), now(), false);
+        let view = View::new(
+            &rows,
+            &live(app, &rows, &external),
+            now(),
+            false,
+            &Refresh::default(),
+        );
         let width = if io::stdout().is_terminal() {
             super::size().0.saturating_sub(1)
         } else {
@@ -694,6 +876,75 @@ pub fn show(app: &App) -> Result<i32> {
 mod tests {
     use super::*;
     use crate::probe::sample;
+    #[test]
+    fn old_percentages_disappear_on_expiry_reset_or_sign_out() {
+        let old = sample("1", 20., 32.);
+        let mut row = Row::new(old.profile.clone(), State::Network);
+        let mut checks = Refresh {
+            previous: Some(
+                serde_json::from_value(serde_json::json!({
+                    "ts": 100., "generation": 1, "inventory": [], "results": [old]
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        assert!(checks.previous(0, &row, 101.).is_some());
+        assert!(checks.previous(0, &row, 221.).is_none());
+        row.status = State::Login;
+        assert!(checks.previous(0, &row, 101.).is_none());
+        row.status = State::Checking;
+        checks.previous.as_mut().unwrap().results[0]
+            .primary
+            .as_mut()
+            .unwrap()
+            .resets_at = Some(105.);
+        assert!(checks.previous(0, &row, 105.).is_none());
+    }
+    #[test]
+    fn retries_are_bounded_and_exhaustion_is_not_an_account_limit() {
+        let mut checks = Refresh::default();
+        let mut row = sample("1", 0., 0.);
+        row.status = State::Network;
+        row.primary = None;
+        row.secondary = None;
+        let rows = [row];
+        for seconds in [2, 5, 10, 20] {
+            let before = Instant::now();
+            checks.finish(&rows);
+            let at = checks.next.unwrap();
+            assert!(at >= before + Duration::from_secs(seconds));
+            assert!(at <= Instant::now() + Duration::from_secs(seconds));
+            let view = View::new(&rows, &Availability::default(), 0., true, &checks);
+            assert!(view.pending);
+            assert_eq!(view.rows[0].status, "RETRYING");
+        }
+        checks.finish(&rows);
+        assert!(!checks.pending());
+        let view = View::new(&rows, &Availability::default(), 0., true, &checks);
+        assert_eq!(view.rows[0].status, "NETWORK");
+        assert_ne!(view.rows[0].tint, RED);
+        assert!(view.footer[1].contains("r to retry"));
+    }
+    #[test]
+    fn progress_on_the_last_retry_earns_more_time_for_the_remaining_profiles() {
+        let mut rows = [sample("1", 0., 0.), sample("2", 0., 0.)];
+        for row in &mut rows {
+            row.status = State::Network;
+        }
+        let mut checks = Refresh::default();
+        for _ in 0..4 {
+            checks.finish(&rows);
+        }
+        assert_eq!(checks.stalled, 3);
+        rows[0].status = State::Ok;
+        checks.finish(&rows);
+        assert!(checks.pending());
+        assert_eq!(checks.stalled, 0);
+        rows[1].status = State::WeekLimit;
+        checks.finish(&rows);
+        assert!(!checks.pending());
+    }
     #[test]
     fn relative_times() {
         assert_eq!(duration(7300.), "2h 2m");
@@ -717,11 +968,11 @@ mod tests {
             ..Default::default()
         };
         live.busy.insert("4".into(), "東京".into());
-        let view = View::new(&data, &live, 0., false);
+        let view = View::new(&data, &live, 0., false, &Refresh::default());
         let out = view.table(95, &Cursor::default()).join("\n");
         assert!(!out.contains("example.org"));
         assert!(out.contains("1h 55m") && out.contains("BUSY") && out.contains("READY"));
-        assert!(view.footer[1].contains("unavailable for 4"));
+        assert!(view.footer[1].contains("r to retry  ·  4"));
         for w in 1..130 {
             for mode in 0..4 {
                 let c = Cursor {

@@ -229,9 +229,13 @@ Run `codex-relay account list`. Here profile 1 is working on `web` and profile 2
 | `Tab` | Switch between limits and accounts |
 | `↑` `↓` · `Enter` | Select a profile and inspect its details |
 | `w` | Toggle countdowns and local reset dates |
-| `r` · `q` | Refresh or quit |
+| `r` · `R` · `q` | Retry unresolved checks or refresh, force a full refresh, quit |
 
-Email addresses appear in the accounts tab and details. Piping `codex-relay account list` produces a plain limits table.
+If a connection drops, the interactive list shows `RETRYING` and checks only unresolved profiles. The delay starts at 2 seconds and grows to 5, 10 and 20 seconds when no new results arrive. Each pass that resolves a profile resets the delay to 2 seconds. After four consecutive retries without progress, the list shows `NETWORK`, `TIMEOUT` or `UNVERIFIED`. Press `r` to retry those profiles immediately. When all checks are complete, `r` refreshes the whole list. You can always press `R` to refresh everything or `q` to quit.
+
+A dim percentage such as `~80%` comes from a recent check. The footer shows when the snapshot was saved. Relay hides these estimates after two minutes or when a reset is due. Only a fresh response can mark a profile `READY`.
+
+Email addresses appear in the accounts tab and details. Piping `codex-relay account list` produces a plain limits table with a shorter retry schedule.
 
 ### Model and reasoning effort
 

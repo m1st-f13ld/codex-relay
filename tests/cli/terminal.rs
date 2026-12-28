@@ -650,7 +650,7 @@ fn account_tabs_show_emails_only_on_request() {
     l.status(["ok", "error", "weekly"]);
     l.lock("2", json!({}));
     let mut p = Pty::start(&mut l.cmd(&["account", "list"]));
-    let first = p.until("Limits unavailable for 2");
+    let first = p.until("Retrying in");
     assert!(
         first.contains("[Limits]") && first.contains("WEEK LEFT") && !first.contains("@example")
     );
@@ -659,7 +659,7 @@ fn account_tabs_show_emails_only_on_request() {
     p.key("\x1b[B");
     p.until(">  2");
     p.key("\r");
-    p.until("Could not fetch rate limits.");
+    p.until("Checking limits again automatically.");
     p.key("\x1b");
     p.until("[Accounts]");
     p.key("w");
@@ -669,6 +669,83 @@ fn account_tabs_show_emails_only_on_request() {
     p.key("q");
     p.finish(0);
     assert_eq!(l.activity("probes").len(), 3);
+}
+#[test]
+fn only_interrupted_checks_retry_and_recover_without_a_keypress() {
+    let l = Lab::new();
+    l.status(["ok", "transient", "weekly"]);
+    fs::create_dir(l.profile(4)).unwrap();
+    l.put("probe-4", "guest");
+    let mut p = Pty::start(&mut l.cmd(&["account", "list"]));
+    let waiting = p.until("Retrying in");
+    for label in [
+        "READY",
+        "RETRYING",
+        "WEEK LIMIT",
+        "SIGN IN",
+        "r retry  R all",
+    ] {
+        assert!(waiting.contains(label), "{waiting}");
+    }
+    let recovered = p.until("2 ready");
+    assert!(recovered.contains("Next → 1"));
+    p.key("q");
+    let out = p.finish(0);
+    assert!(!out.contains("NO DATA") && !out.contains("Limits unavailable"));
+    let mut calls = l.activity("probes");
+    calls.sort();
+    assert_eq!(calls, ["1", "2", "2", "3", "4"]);
+    assert!(l.activity("launches").is_empty());
+}
+#[test]
+fn cached_limits_are_only_a_visual_hint_and_quit_interrupts_backoff() {
+    let l = Lab::new();
+    l.remaining(2, 61, 83, 0);
+    l.run(&["account", "list"], 0);
+    l.status(["guest", "error", "five"]);
+    let mut p = Pty::start(&mut l.cmd(&["account", "list"]));
+    let out = p.until("Retrying in");
+    assert!(out.contains("~61%") && out.contains("~83%") && out.contains("~ last known at"));
+    assert!(!out.contains("READY") && !out.contains("Next →") && !out.contains("@example"));
+    p.key("q");
+    p.finish(0);
+    assert_eq!(l.activity("probes").len(), 6);
+    assert!(l.activity("launches").is_empty());
+    let cache: Value =
+        serde_json::from_str(&read(l.base.join(".relay-cache/profiles.json"))).unwrap();
+    let rows = &cache["results"];
+    assert_eq!(rows[0]["status"], "NOT LOGGED IN");
+    assert_eq!(rows[1]["status"], "UNKNOWN");
+    assert!(rows[1]["primary"].is_null() && rows[1]["secondary"].is_null());
+    assert_eq!(rows[2]["status"], "5H LIMIT");
+}
+#[test]
+fn refresh_during_backoff_rechecks_only_the_unresolved_profiles() {
+    let l = Lab::new();
+    l.status(["ok", "error", "weekly"]);
+    let mut p = Pty::start(&mut l.cmd(&["account", "list"]));
+    p.until("Retrying in");
+    l.put("probe-2", "ok");
+    p.key("r");
+    p.until("2 ready");
+    p.key("q");
+    p.finish(0);
+    let mut probes = l.activity("probes");
+    probes.sort();
+    assert_eq!(probes, ["1", "2", "2", "3"]);
+}
+#[test]
+fn full_refresh_during_backoff_can_update_confirmed_limits_too() {
+    let l = Lab::new();
+    l.status(["ok", "error", "weekly"]);
+    let mut p = Pty::start(&mut l.cmd(&["account", "list"]));
+    p.until("Retrying in");
+    l.status(["ok"; 3]);
+    p.key("R");
+    p.until("3 ready");
+    p.key("q");
+    p.finish(0);
+    assert_eq!(l.activity("probes").len(), 6);
 }
 #[test]
 fn accounts_can_be_closed_while_a_probe_is_blocked() {

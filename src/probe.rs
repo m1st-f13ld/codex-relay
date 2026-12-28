@@ -37,6 +37,7 @@ pub enum State {
     Api,
     #[default]
     Unknown,
+    Network,
     Error,
     Timeout,
     Checking,
@@ -47,7 +48,32 @@ impl State {
         matches!(self, Self::HourLimit | Self::WeekLimit | Self::Limit)
     }
     pub fn retry(self) -> bool {
-        matches!(self, Self::Unknown | Self::Error | Self::Timeout)
+        matches!(
+            self,
+            Self::Unknown | Self::Error | Self::Timeout | Self::Network
+        )
+    }
+    fn rpc_error(error: &Value) -> Self {
+        let msg = error["message"].as_str().unwrap_or("").to_lowercase();
+        if msg.contains("timeout") || msg.contains("timed out") {
+            Self::Timeout
+        } else if [
+            "error sending request",
+            "workspace routing discovery failed",
+            "connection reset",
+            "connection refused",
+            "network is unreachable",
+            "offline",
+        ]
+        .iter()
+        .any(|pattern| msg.contains(pattern))
+        {
+            Self::Network
+        } else if msg.contains("auth") || msg.contains("login") {
+            Self::Login
+        } else {
+            Self::Error
+        }
     }
 }
 
@@ -167,14 +193,17 @@ fn decode(profile: Profile, account: &Value, limits: &Value) -> Row {
     let result = &limits["result"];
     let err = &limits["error"];
     if !account["error"].is_null() {
-        row.status = State::Error;
+        row.status = State::rpc_error(&account["error"]);
         return row;
     }
-    if acc.is_null() && (!err.is_null() || account["result"].get("account").is_some()) {
+    if acc.is_null() && account["result"].get("account").is_some() {
         row.status = State::Login;
         return row;
     }
     if !acc.is_object() {
+        if !err.is_null() {
+            row.status = State::rpc_error(err);
+        }
         return row;
     }
     row.email = acc["email"].as_str().unwrap_or("").into();
@@ -185,14 +214,7 @@ fn decode(profile: Profile, account: &Value, limits: &Value) -> Row {
         return row;
     }
     if !err.is_null() {
-        let msg = err["message"].as_str().unwrap_or("").to_lowercase();
-        row.status = if msg.contains("auth") || msg.contains("login") {
-            State::Login
-        } else if msg.contains("timeout") || msg.contains("timed out") {
-            State::Timeout
-        } else {
-            State::Error
-        };
+        row.status = State::rpc_error(err);
         return row;
     }
     let allowed = match result.get("ordinaryUsageAllowed") {
@@ -236,48 +258,21 @@ fn decode(profile: Profile, account: &Value, limits: &Value) -> Row {
     row
 }
 pub fn inspect(binary: &Path, profile: &Profile, quick: bool, cancel: &AtomicBool) -> Row {
-    let mut row = Row::new(profile.clone(), State::Unknown);
-    for wait in [0, 500, 1100] {
-        if wait != 0 {
-            if quick {
-                break;
-            }
-            let until = Instant::now() + Duration::from_millis(wait);
-            while !cancelled(cancel) && Instant::now() < until {
-                thread::sleep(Duration::from_millis(30));
-            }
-        }
-        // A retry from an old accounts screen must not recreate a home
-        // that was archived while the screen was open.
-        if cancelled(cancel) || (!profile.is_default && !profile.exists()) {
-            break;
-        }
-        match rpc(binary, profile, quick, cancel) {
-            Ok((a, l)) => {
-                row = decode(profile.clone(), &a, &l);
-                let msg = l["error"]["message"].as_str().unwrap_or("").to_lowercase();
-                if ![
-                    "failed to fetch",
-                    "error sending request",
-                    "timeout",
-                    "timed out",
-                ]
-                .iter()
-                .any(|pat| msg.contains(pat))
-                {
-                    break;
-                }
-            }
-            Err(e) => {
-                row.status = if e.to_string() == "timeout" {
-                    State::Timeout
-                } else {
-                    State::Error
-                }
-            }
-        }
+    // A retry must never recreate a profile archived while the list was open.
+    if cancelled(cancel) || (!profile.is_default && !profile.exists()) {
+        return Row::new(profile.clone(), State::Unknown);
     }
-    row
+    match rpc(binary, profile, quick, cancel) {
+        Ok((a, l)) => decode(profile.clone(), &a, &l),
+        Err(e) => Row::new(
+            profile.clone(),
+            if e.to_string() == "timeout" {
+                State::Timeout
+            } else {
+                State::Error
+            },
+        ),
+    }
 }
 
 type Signature = (String, std::path::PathBuf, Option<u64>, Option<u64>);
@@ -319,31 +314,34 @@ impl Inventory {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Cache {
-    ts: f64,
+pub struct Cache {
+    pub ts: f64,
     #[serde(flatten)]
     source: Inventory,
-    results: Vec<Row>,
+    pub results: Vec<Row>,
 }
-pub fn hints(app: &App, catalog: &[Profile], inventory: &Inventory) -> Option<Vec<Row>> {
+pub const CACHE_SECONDS: f64 = 120.;
+pub fn hints(app: &App, catalog: &[Profile], inventory: &Inventory) -> Option<Cache> {
     let bytes = runtime::read_small(
         &app.base.join(".relay-cache/profiles.json"),
         4 * 1024 * 1024,
     )
     .ok()?;
     let cache: Cache = serde_json::from_slice(&bytes).ok()?;
-    if !(0.0..=120.0).contains(&(now() - cache.ts))
+    if !(0.0..=CACHE_SECONDS).contains(&(now() - cache.ts))
         || cache.source != *inventory
         || cache.results.len() != catalog.len()
-        || cache
-            .results
-            .iter()
-            .zip(catalog)
-            .any(|(r, p)| r.profile != *p)
+        || cache.results.iter().zip(catalog).any(|(r, p)| {
+            r.profile != *p
+                || [r.primary, r.secondary]
+                    .into_iter()
+                    .flatten()
+                    .any(|w| !w.valid())
+        })
     {
         return None;
     }
-    Some(cache.results)
+    Some(cache)
 }
 pub fn invalidate(app: &App) -> Result<()> {
     let folder = app.base.join(".relay-cache");
@@ -351,8 +349,9 @@ pub fn invalidate(app: &App) -> Result<()> {
     runtime::remove(&folder.join("profiles.json"))?;
     Ok(())
 }
-fn cache(app: &App, inventory: &Inventory, rows: &[Row]) -> Result<()> {
-    if rows.is_empty() || inventory.changed(app) {
+pub fn cache(app: &App, inventory: &Inventory, rows: &[Row], checked: Instant) -> Result<()> {
+    let age = checked.elapsed().as_secs_f64();
+    if rows.is_empty() || age > CACHE_SECONDS || inventory.changed(app) {
         return Ok(());
     }
     let mut safe = rows.to_vec();
@@ -362,20 +361,25 @@ fn cache(app: &App, inventory: &Inventory, rows: &[Row]) -> Result<()> {
         }
     }
     let bytes = serde_json::to_vec(
-        &json!({"ts":now(),"inventory":inventory.inventory,"generation":inventory.generation,"results":safe}),
+        &json!({"ts":now()-age,"inventory":inventory.inventory,"generation":inventory.generation,"results":safe}),
     )?;
     runtime::write_private(&app.base.join(".relay-cache/profiles.json"), bytes)
 }
 
-// Bound the number of local stdio clients even with a large profile list.
-const MAX_PARALLEL_CHECKS: usize = 6;
+// Never hold up the first check of another profile with a sleeping retry.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pass {
+    Quick,
+    List,
+    Retry,
+}
 
 /// Keep terminal I/O on the caller's thread. The worker pool only sends complete rows.
 pub fn refresh(
     binary: &Path,
     rows: &mut [Row],
     indices: &[usize],
-    quick: bool,
+    pass: Pass,
     cancel: &AtomicBool,
     mut progress: impl FnMut(&[Row]),
 ) {
@@ -384,25 +388,33 @@ pub fn refresh(
         .iter()
         .map(|&i| (i, rows[i].profile.clone()))
         .collect();
+    let parallel = match pass {
+        Pass::Quick => 6,
+        Pass::List => 4,
+        Pass::Retry => 2,
+    };
     thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
-        for _ in 0..jobs.len().min(MAX_PARALLEL_CHECKS) {
+        for _ in 0..jobs.len().min(parallel) {
             let (jobs, cursor, tx) = (&jobs, &cursor, tx.clone());
             scope.spawn(move || {
                 while !cancelled(cancel) {
                     let Some((i, p)) = jobs.get(cursor.fetch_add(1, Ordering::Relaxed)) else {
                         break;
                     };
-                    if tx.send((*i, inspect(binary, p, quick, cancel))).is_err() {
+                    if tx
+                        .send((*i, inspect(binary, p, pass == Pass::Quick, cancel)))
+                        .is_err()
+                    {
                         break;
                     }
                 }
             });
         }
         drop(tx);
-        for (i, row) in rx {
+        for (done, (i, row)) in rx.into_iter().enumerate() {
             rows[i] = row;
-            if !cancelled(cancel) && rows.iter().any(|r| r.status == State::Checking) {
+            if !cancelled(cancel) && done + 1 < jobs.len() {
                 progress(rows);
             }
         }
@@ -414,7 +426,6 @@ pub fn collect(
     omit: &HashSet<String>,
     quick: bool,
     cancel: &AtomicBool,
-    mut progress: impl FnMut(&[Row]),
 ) -> Vec<Row> {
     let stamp = Inventory::get(app, catalog);
     let mut rows: Vec<_> = catalog
@@ -433,10 +444,29 @@ pub fn collect(
     let indices: Vec<_> = (0..rows.len())
         .filter(|&i| rows[i].status == State::Checking)
         .collect();
-    progress(&rows);
-    refresh(&app.binary, &mut rows, &indices, quick, cancel, progress);
+    let pass = if quick { Pass::Quick } else { Pass::List };
+    refresh(&app.binary, &mut rows, &indices, pass, cancel, |_| {});
+    let checked = Instant::now();
+    // Piped lists keep a short, bounded retry budget. Launches have their
+    // own selection policy and never wait for the browser's backoff.
+    if !quick {
+        for wait in [500, 1100] {
+            let retry: Vec<_> = indices
+                .iter()
+                .copied()
+                .filter(|&i| rows[i].status.retry())
+                .collect();
+            if retry.is_empty() || cancelled(cancel) {
+                break;
+            }
+            if runtime::pause(Duration::from_millis(wait)).is_err() || stamp.changed(app) {
+                break;
+            }
+            refresh(&app.binary, &mut rows, &retry, Pass::Retry, cancel, |_| {});
+        }
+    }
     if !cancelled(cancel) {
-        let _ = cache(app, &stamp, &rows);
+        let _ = cache(app, &stamp, &rows, checked);
     }
     rows
 }
@@ -457,6 +487,27 @@ pub fn sample(name: &str, used: f64, week: f64) -> Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn connection_failures_can_affect_either_request() {
+        let profile = sample("1", 0., 0.).profile;
+        let signed_in = json!({"result":{"account":{"type":"chatgpt"}}});
+        let network = json!({"error":{"message":"failed to fetch codex rate limits: error sending request for url"}});
+        let route = json!({"error":{"message":"workspace routing discovery failed"}});
+        let timeout = json!({"error":{"message":"request timed out"}});
+        let login = json!({"error":{"message":"login required"}});
+        for (account, limits, expected) in [
+            (&signed_in, &network, State::Network),
+            (&route, &network, State::Network),
+            (&json!({"result":{}}), &network, State::Network),
+            (&signed_in, &timeout, State::Timeout),
+            (&signed_in, &login, State::Login),
+        ] {
+            let row = decode(profile.clone(), account, limits);
+            assert_eq!(row.status, expected);
+            assert_eq!(row.status.retry(), expected != State::Login);
+            assert!(!row.verified());
+        }
+    }
     #[test]
     fn invalid_data_never_admits_a_client() {
         let profile = sample("1", 0., 0.).profile;

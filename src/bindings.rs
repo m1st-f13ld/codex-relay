@@ -196,7 +196,7 @@ fn bind(app: &App, cwd: &Path, expected: Option<&str>, released: bool) -> Result
                 .map(|p| p.name.clone()),
         );
     }
-    let rows = probe::collect(app, &catalog, &omit, true, &cancel, |_| {});
+    let rows = probe::collect(app, &catalog, &omit, true, &cancel);
     runtime::check()?;
     let external = activity::outside(app, &catalog, true)?;
     let _lock = runtime::mutex(&app.locks, ".select.lock")?;
