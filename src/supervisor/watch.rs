@@ -4,11 +4,11 @@ use super::model::Selection;
 use crate::{
     activity::{self, Lease},
     history, operations,
-    profiles::Profile,
+    profiles::{self, Profile},
     runtime::{self, now},
     sessions::{self, Conversation},
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use chrono::DateTime;
 use serde_json::{Value, json};
 use std::{
@@ -102,6 +102,7 @@ impl Events {
 
 struct FileState {
     ino: u64,
+    initial: (u64, i64, i64),
     len: u64,
     offset: u64,
 }
@@ -109,17 +110,23 @@ impl FileState {
     fn snapshot(m: &fs::Metadata) -> Self {
         Self {
             ino: m.ino(),
+            initial: (m.len(), m.mtime(), m.mtime_nsec()),
             len: m.len(),
             offset: m.len(),
         }
+    }
+    fn unchanged(&self, m: &fs::Metadata) -> bool {
+        m.is_file() && self.ino == m.ino() && self.initial == (m.len(), m.mtime(), m.mtime_nsec())
     }
 }
 
 pub struct Watch<'a> {
     profile: &'a Profile,
+    home: Option<(u64, u64)>,
     cwd: &'a Path,
     locks: &'a Path,
     source: Option<&'a str>,
+    original: Option<(&'a Path, Option<FileState>)>,
     lease: &'a Lease,
     start: f64,
     files: HashMap<PathBuf, FileState>,
@@ -135,6 +142,42 @@ pub struct Watch<'a> {
 }
 
 impl<'a> Watch<'a> {
+    // An empty user-message field isn't proof that startup failed. Even
+    // metadata, a partial record or a write to a native resume rules out
+    // replay. Recheck the original snapshot after the reconnect countdown.
+    pub(super) fn check_retry(&self) -> Result<()> {
+        ensure!(
+            self.untouched(),
+            "Local history or profile changed. Stopped reconnecting to avoid repeating work."
+        );
+        Ok(())
+    }
+
+    fn untouched(&self) -> bool {
+        if self.fresh
+            || self.switched
+            || self.saw_user
+            || self.work.active()
+            || !self
+                .home
+                .is_some_and(|home| profiles::identity(self.profile).ok() == Some(home))
+        {
+            return false;
+        }
+        if let Some((path, original)) = &self.original
+            && !original
+                .as_ref()
+                .is_some_and(|old| path.symlink_metadata().is_ok_and(|m| old.unchanged(&m)))
+        {
+            return false;
+        }
+        let files = sessions::rollouts(&self.profile.dir, None, 0.);
+        files.len() == self.files.len()
+            && files
+                .iter()
+                .all(|(path, m)| self.files.get(path).is_some_and(|old| old.unchanged(m)))
+    }
+
     pub fn continuation(&self) -> Option<&Conversation> {
         let item = self.tracked.as_ref()?;
         (self.fresh && !self.switched && item.parent.as_deref() == Some(self.source?))
@@ -146,8 +189,8 @@ impl<'a> Watch<'a> {
         cwd: &'a Path,
         locks: &'a Path,
         lease: &'a Lease,
-        source: Option<&'a str>,
-        native: Option<&Conversation>,
+        source: Option<&'a Conversation>,
+        native: bool,
         interactive: bool,
     ) -> Result<Self> {
         let files: HashMap<_, _> = sessions::rollouts(&profile.dir, None, 0.)
@@ -155,7 +198,7 @@ impl<'a> Watch<'a> {
             .map(|(path, m)| (path, FileState::snapshot(&m)))
             .collect();
         let start = now();
-        let mut tracked = native.cloned();
+        let mut tracked = source.filter(|_| native).cloned();
         if let Some(item) = &mut tracked {
             let mut file = sessions::open_log(&item.path)?;
             if !files.contains_key(&item.path)
@@ -169,9 +212,18 @@ impl<'a> Watch<'a> {
         let ignored = activity::open(&activity::entries(locks, false));
         let watch = Self {
             profile,
+            home: profiles::identity(profile).ok(),
             cwd,
             locks,
-            source,
+            source: source.map(|item| item.id.as_str()),
+            original: source.filter(|_| !native).map(|item| {
+                let state = item
+                    .path
+                    .symlink_metadata()
+                    .ok()
+                    .map(|m| FileState::snapshot(&m));
+                (item.path.as_path(), state)
+            }),
             lease,
             start,
             files,
@@ -286,10 +338,9 @@ impl<'a> Watch<'a> {
                 continue;
             }
             newest = modified;
-            self.files.entry(path.clone()).or_insert(FileState {
-                ino: m.ino(),
-                len: m.len(),
+            self.files.entry(path.clone()).or_insert_with(|| FileState {
                 offset: 0,
+                ..FileState::snapshot(&m)
             });
             self.fresh = !old;
             candidate = Some(Conversation {

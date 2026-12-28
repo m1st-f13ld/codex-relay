@@ -7,6 +7,7 @@ use unicode_width::UnicodeWidthStr;
 #[derive(Clone, PartialEq)]
 pub(super) enum Action {
     Checking,
+    Reconnecting(u64),
     Selected(String),
     Queued {
         next: Option<(i64, String)>,
@@ -42,6 +43,7 @@ fn fit(width: usize, choices: &[&str]) -> String {
 impl Action {
     pub(super) fn title(&self, project: &str) -> String {
         match self {
+            Self::Reconnecting(_) => format!("codex-relay · reconnecting · {project}"),
             Self::Selected(account) => format!("codex-relay · {account} · {project}"),
             Self::Switching { from, to } => format!("codex-relay · {from} → {to} · {project}"),
             _ => format!("codex-relay · {project}"),
@@ -51,6 +53,19 @@ impl Action {
     pub(super) fn caption(&self, width: usize, elapsed: u64) -> String {
         match self {
             Self::Checking => fit(width, &["Checking accounts", "Checking", "…"]),
+            Self::Reconnecting(delay) => {
+                let left = delay.saturating_sub(elapsed);
+                fit(
+                    width,
+                    &[
+                        &format!("Connection lost · retrying in {left}s · Ctrl+C to cancel"),
+                        &format!("Retrying in {left}s · Ctrl+C to cancel"),
+                        &format!("Retrying in {left}s"),
+                        &format!("Retry {left}s"),
+                        &format!("{left}s"),
+                    ],
+                )
+            }
             Self::Selected(account) => fit(
                 width,
                 &[
@@ -174,6 +189,7 @@ mod tests {
             for action in [
                 Action::Selected("very-long-profile-name".into()),
                 Action::Checking,
+                Action::Reconnecting(30),
                 Action::Queued {
                     next: None,
                     low_balance: false,

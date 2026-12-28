@@ -22,6 +22,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub const RETRY_DELAYS: [u64; 4] = [2, 5, 10, 20];
+
+// An automatic handoff already has permission to wait for an account.
+// Keep a disconnected terminal alive without spinning on an offline network.
+pub fn network_delays(continuing: bool) -> impl Iterator<Item = u64> {
+    RETRY_DELAYS
+        .into_iter()
+        .chain(std::iter::repeat(30).take_while(move |_| continuing))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum State {
@@ -487,6 +497,16 @@ pub fn sample(name: &str, used: f64, week: f64) -> Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_automatic_handoff_keeps_reconnecting_after_the_fourth_retry() {
+        assert_eq!(network_delays(false).collect::<Vec<_>>(), [2, 5, 10, 20]);
+        assert_eq!(
+            network_delays(true).take(7).collect::<Vec<_>>(),
+            [2, 5, 10, 20, 30, 30, 30]
+        );
+    }
+
     #[test]
     fn connection_failures_can_affect_either_request() {
         let profile = sample("1", 0., 0.).profile;

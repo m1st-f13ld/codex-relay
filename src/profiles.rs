@@ -209,7 +209,7 @@ fn archive(p: &Profile, base: &Path, tag: &str) -> Result<PathBuf> {
     let _ = bucket.keep();
     Ok(dest)
 }
-fn identity(p: &Profile) -> Result<(u64, u64)> {
+pub(crate) fn identity(p: &Profile) -> Result<(u64, u64)> {
     let m = p.dir.symlink_metadata()?;
     ensure!(m.is_dir(), "Profile changed. Try again.");
     Ok((m.dev(), m.ino()))

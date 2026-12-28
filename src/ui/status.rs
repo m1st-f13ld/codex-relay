@@ -91,6 +91,12 @@ impl Status {
         self.show(Action::Checking)
     }
 
+    pub fn reconnect(&mut self, seconds: u64) -> Result<()> {
+        self.show(Action::Reconnecting(seconds));
+        self.hold_until(Instant::now() + Duration::from_secs(seconds))?;
+        runtime::check()
+    }
+
     pub fn queued(&mut self, reset: Option<&(f64, String)>, low_balance: bool) {
         self.show(Action::Queued {
             next: reset.map(|(at, name)| (*at as i64, clean(name))),

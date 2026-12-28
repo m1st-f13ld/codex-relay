@@ -154,7 +154,21 @@ With `share_history` enabled, Relay can switch profiles after a usage limit. An 
 
 Once the wait ends, Relay checks profiles and prepares the transcript. A spinner and a title such as `⠹ codex-relay · 2 → 3 · web` show the transfer. The disk collapses only when the next chat is ready to launch. Relay restores the previous title and leaves subsequent updates to Codex.
 
-**The countdown shows the maximum wait before Relay looks for another profile.** A running command can be interrupted. Check its result before repeating it.
+**If the connection drops, leave the terminal open.** Relay shows a countdown and retries automatically. Press `Ctrl+C` to cancel.
+
+<details>
+<summary><strong>When does Relay reconnect?</strong></summary>
+
+For a local interactive chat or `resume`, Relay retries after 2, 5, 10 and 20 seconds. During an automatic switch after a usage limit, it keeps retrying every 30 seconds after that. Each delay starts when the previous check or launch fails.
+
+- While choosing a profile, Relay checks again if no account is ready and a network error or timeout left a candidate unverified. A queued transfer keeps its place.
+- If Codex exits during startup with a recognized network error from `account/read`, such as `workspace routing discovery failed`, Relay reopens the same profile with the same arguments, attachments and transcript. It keeps the account reserved and checks for changes to the profile and conversation logs before each retry.
+
+An internal error code such as `-32603` alone does not trigger a retry. Relay stops if it sees new activity or a change to the original log. The retry applies only to the initial account check, before a conversation starts. It never repeats commands within a chat, `exec`, `review`, remote sessions or workspace jobs.
+
+</details>
+
+**The command countdown shows the maximum wait before Relay looks for another profile.** A running command can be interrupted. Check its result before repeating it.
 
 <details>
 <summary><strong>How long does Relay wait for a command?</strong></summary>

@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "codex-relay"
-version = "1.6.3"
+version = "1.6.4"
 dependencies = [
  "anyhow",
  "base64",

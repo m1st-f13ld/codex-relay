@@ -3,6 +3,7 @@
 mod drain;
 mod model;
 mod naming;
+mod startup;
 mod watch;
 use crate::{
     App,
@@ -22,8 +23,7 @@ use std::{
     env,
     io::{self, IsTerminal, Write},
     path::Path,
-    process::Command,
-    thread,
+    process::{Command, Stdio},
     time::Duration,
 };
 use watch::Watch;
@@ -38,6 +38,12 @@ struct ClientExit {
     choice: Option<model::Choice>,
 }
 
+struct Attempt {
+    code: i32,
+    hit: bool,
+    network: bool,
+}
+
 struct Launch<'a> {
     app: &'a App,
     lease: &'a Lease,
@@ -46,6 +52,8 @@ struct Launch<'a> {
     source: Option<&'a Conversation>,
     native: bool,
     interactive: bool,
+    reconnect: bool,
+    continuing: bool,
 }
 impl Launch<'_> {
     fn run(
@@ -63,17 +71,68 @@ impl Launch<'_> {
             self.cwd,
             &self.app.locks,
             self.lease,
-            source,
-            self.source.filter(|_| self.native),
+            self.source,
+            self.native,
             self.interactive,
         )?;
         let mut cmd = Command::new(&self.app.binary);
         self.profile.configure(&mut cmd);
         cmd.args(argv).current_dir(self.cwd);
+        if self.reconnect {
+            cmd.stderr(Stdio::piped());
+        }
+        let mut delays = probe::network_delays(self.continuing);
+        let Attempt { code, hit, .. } = loop {
+            let attempt = self.attempt(&mut cmd, hud, &mut watch, &mut naming)?;
+            if !attempt.network {
+                break attempt;
+            }
+            watch.check_retry()?;
+            let Some(seconds) = delays.next() else {
+                eprintln!("Codex could not connect after several attempts. Check your connection.");
+                if let Some(id) = source {
+                    eprintln!("Resume with codex-relay resume {id}");
+                }
+                break attempt;
+            };
+            // Keep the lease, power protection, argv and the exact same
+            // continuation snapshot. This is not a second account switch.
+            hud.reconnect(seconds)?;
+            hud.finish_preparation(&self.profile.name)?;
+            watch.check_retry()?;
+        };
+        let missing_request = !watch.saw_user && !watch.switched;
+        let mut selection = std::mem::take(&mut watch.selection);
+        let continuation = watch.continuation();
+        let same_chat =
+            missing_request || continuation.is_some() || (self.native && !watch.switched);
+        let verified = match requested {
+            Some(c) if !self.native && same_chat => selection.verify(c, continuation),
+            _ => true,
+        };
+        Ok(ClientExit {
+            code,
+            unfinished: watch.work.active(),
+            limit: if hit { watch.tracked } else { None },
+            missing_request,
+            same_chat,
+            verified,
+            choice: selection.current(),
+        })
+    }
+
+    fn attempt(
+        &self,
+        cmd: &mut Command,
+        hud: &mut Status,
+        watch: &mut Watch<'_>,
+        naming: &mut naming::Plan,
+    ) -> Result<Attempt> {
         let _handoff = hud.before_client();
         runtime::check()?;
         let saved = Terminal::save().ok();
         let mut child = cmd.spawn().context("Could not start the Codex CLI")?;
+        let mut diagnostics = startup::Diagnostics::new(child.stderr.take());
         let mut hit = false;
         let mut drain = Drain::default();
         let mut interrupted = false;
@@ -96,14 +155,14 @@ impl Launch<'_> {
                 match observation {
                     Ok(events) => {
                         let step = drain.poll(
-                            &watch,
+                            watch,
                             &events,
                             (!finished).then_some(child.id()),
                             hud,
                             &self.profile.name,
                         );
                         match step {
-                            Step::Live => naming.apply(self, &watch, finished),
+                            Step::Live => naming.apply(self, watch, finished),
                             Step::Switch => hit = true,
                             Step::Wait(..) | Step::Flush => {}
                         }
@@ -130,10 +189,11 @@ impl Launch<'_> {
                 if runtime::signal() != 0 || child.try_wait()?.is_some() {
                     break;
                 }
-                thread::sleep(Duration::from_millis(50));
+                diagnostics.wait(Duration::from_millis(50));
             }
         }
         let code = runtime::code(child.wait()?);
+        let connection_error = diagnostics.finish();
         drain.clear_notice(hud, &self.profile.name);
         drop(saved);
         if (interrupted || hit && code != 0) && hud.enabled {
@@ -147,25 +207,12 @@ impl Launch<'_> {
                     "Command completion is unconfirmed. Check the original work before retrying."
                 );
             }
-            naming.apply(self, &watch, true);
+            naming.apply(self, watch, true);
         }
-        let missing_request = !watch.saw_user && !watch.switched;
-        let mut selection = std::mem::take(&mut watch.selection);
-        let continuation = watch.continuation();
-        let same_chat =
-            missing_request || continuation.is_some() || (self.native && !watch.switched);
-        let verified = match requested {
-            Some(c) if !self.native && same_chat => selection.verify(c, continuation),
-            _ => true,
-        };
-        Ok(ClientExit {
+        Ok(Attempt {
             code,
-            unfinished: watch.work.active(),
-            limit: if hit { watch.tracked } else { None },
-            missing_request,
-            same_chat,
-            verified,
-            choice: selection.current(),
+            hit,
+            network: connection_error && code == 1 && watching && !hit && !interrupted,
         })
     }
 }
@@ -217,7 +264,10 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
     let mut live = false;
     let mut pending = cli.requests.first().map_or("", String::as_str);
     let mut images = cli.image_flags.as_slice();
-    if !cli.remote() && matches!(cli.command.as_str(), "" | "resume") {
+    let local_chat = !cli.remote() && matches!(cli.command.as_str(), "" | "resume");
+    let reconnect =
+        hud.enabled && local_chat && use_choice && !cli.has_any(&["--ephemeral", "--worktree"]);
+    if local_chat {
         hud.begin();
     }
     loop {
@@ -231,6 +281,7 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
             source: source.as_ref().map(|r| r.id.as_str()).or(exec_id),
             exhausted: &exhausted,
             continuing: started,
+            reconnect,
         };
         let prepare = || {
             cli.check_transfer()?;
@@ -325,6 +376,8 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
             source: source.as_ref().or(batch.as_ref()),
             native: native || batch.is_some(),
             interactive,
+            reconnect,
+            continuing: started,
         };
         let mut argv = cli.with_defaults(argv, &app.config);
         let requested = if use_choice && source.is_some() {

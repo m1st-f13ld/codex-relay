@@ -29,6 +29,7 @@ pub struct Request<'a> {
     pub source: Option<&'a str>,
     pub exhausted: &'a HashMap<String, f64>,
     pub continuing: bool,
+    pub reconnect: bool,
 }
 fn check_open(request: &Request, entries: &[Entry]) -> Result<()> {
     if request
@@ -258,6 +259,7 @@ pub fn choose(
     let mut approved = req.continuing;
     let mut queued = now();
     let mut retries = 0;
+    let mut delays = probe::network_delays(req.continuing);
     'probe: loop {
         runtime::check()?;
         let catalog = app.catalog()?;
@@ -362,8 +364,19 @@ pub fn choose(
                             || r.status.limited()
                             || excluded.contains(r.name()))
                 });
+            // With a flaky connection the first three immediate retries
+            // can all miss. Don't mistake an unverified profile for a limit
+            // or wait for an unrelated busy account to become free.
+            let disconnected = req.reconnect
+                && rows.iter().any(|row| {
+                    eligible(row.name())
+                        && !live.busy.contains_key(row.name())
+                        && !excluded.contains(row.name())
+                        && matches!(row.status, State::Network | State::Timeout)
+                });
+            let reconnect = disconnected.then(|| delays.next()).flatten();
             ensure!(
-                possible,
+                possible || reconnect.is_some(),
                 "No verified usage data for an available account. Run codex-relay account list."
             );
             let ts = now();
@@ -385,6 +398,14 @@ pub fn choose(
                     "requested_session_id":req.source,"power_active":req.continuing,
                     "reserved_account":reservation.map(|p|&p.1)}),
                 )?;
+            }
+            if let Some(seconds) = reconnect {
+                // A waiting handoff keeps its place and its source ID, but
+                // releases the exhausted account and the selection mutex.
+                drop(_guard);
+                hud.reconnect(seconds)?;
+                hud.checking();
+                continue 'probe;
             }
             let delay = upcoming
                 .first()

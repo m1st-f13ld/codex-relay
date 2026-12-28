@@ -26,8 +26,6 @@ mod subscriptions;
 use panel::{DIM, GREEN, Palette, RED, SILVER, TEXT, YELLOW};
 use subscriptions::{Subscriptions, Term};
 
-const RETRY_DELAYS: [u64; 4] = [2, 5, 10, 20];
-
 // Only the renderer sees old percentages. Neither occupancy nor the launch
 // cache can use these values to mark a failed check as ready.
 #[derive(Default)]
@@ -53,7 +51,7 @@ impl Refresh {
             0
         };
         self.remaining = remaining;
-        self.next = RETRY_DELAYS
+        self.next = probe::RETRY_DELAYS
             .get(self.stalled)
             .filter(|_| remaining > 0)
             .map(|&delay| Instant::now() + Duration::from_secs(delay));
