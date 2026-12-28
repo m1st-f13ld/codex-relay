@@ -10,6 +10,7 @@
 .zshrc*
 .relay-*/
 config.json
+paid-until.json
 config.toml
 auth.json
 sessions/

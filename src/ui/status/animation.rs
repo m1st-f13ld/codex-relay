@@ -19,10 +19,7 @@ const NANOS_PER_SECOND: u128 = 1_000_000_000;
 fn color_mode() -> Color {
     if !ui::color() {
         Color::Mono
-    } else if matches!(env::var("COLORTERM").as_deref(), Ok("truecolor" | "24bit"))
-        || env::var("TERM_PROGRAM").is_ok_and(|s| s.eq_ignore_ascii_case("ghostty"))
-        || env::var("TERM").is_ok_and(|s| s.contains("ghostty") || s.contains("direct"))
-    {
+    } else if ui::truecolor() {
         Color::Rgb
     } else if env::var("TERM").is_ok_and(|s| s.contains("256color"))
         || env::var("TERM_PROGRAM").as_deref() == Ok("Apple_Terminal")

@@ -663,6 +663,10 @@ fn account_tabs_show_emails_only_on_request() {
     p.key("\x1b");
     p.until("[Accounts]");
     p.key("w");
+    p.until("DAYS LEFT");
+    p.key("\t");
+    p.until("RESET IN");
+    p.key("w");
     p.until("RESET AT");
     p.resize(47, 12);
     p.until("w timers");
@@ -670,6 +674,73 @@ fn account_tabs_show_emails_only_on_request() {
     p.finish(0);
     assert_eq!(l.activity("probes").len(), 3);
 }
+#[test]
+fn local_subscription_dates_stay_on_the_account_side_of_the_browser() {
+    let l = Lab::new();
+    l.lock("1", json!({}));
+    let today = chrono::Local::now().date_naive();
+    let date = today + chrono::Days::new(2);
+    let display = date.format("%d %b %Y").to_string();
+    l.put(
+        ".config/codex-relay/paid-until.json",
+        json!({
+            "TEST1@example.org": date.to_string(),
+            "test2@example.org": "2027-02-30",
+            "unrelated@example.org": "2030-01-31"
+        })
+        .to_string(),
+    );
+    let mut p = Pty::start(&mut l.cmd(&["account", "list"]));
+    let limits = p.until("Next → 2");
+    assert!(limits.contains("PROJECT") && !limits.contains(&display));
+    p.key("w");
+    p.until("RESET AT");
+    p.key("\t");
+    let accounts = p.until(&display);
+    assert!(accounts.contains("PAID UNTIL") && accounts.contains("test1@example.org"));
+    assert!(!accounts.contains("PROJECT") && !accounts.contains("2030"));
+    p.key("w");
+    let days = p.until("DAYS LEFT");
+    assert!(days.contains("2 days") && days.contains('—'));
+    p.key("\t");
+    let limits = p.until("RESET AT");
+    assert!(!limits.contains("@example") && !limits.contains("2 days"));
+    p.key("q");
+    p.finish(0);
+    let cache = read(l.base.join(".relay-cache/profiles.json"));
+    assert!(!cache.contains("@example") && !cache.contains(&date.to_string()));
+    let pipe = l.run(&["account", "list"], 0);
+    assert!(!pipe.contains(&display) && !pipe.contains("PAID UNTIL"));
+}
+
+#[test]
+fn account_highlight_updates_in_place_and_stops_on_recovery() {
+    let l = Lab::new();
+    l.status(["ok", "transient", "weekly"]);
+    let mut p = Pty::start(
+        l.cmd(&["account", "list"])
+            .env_remove("NO_COLOR")
+            .env("COLORTERM", "truecolor"),
+    );
+    p.until("Retrying in");
+    let pulse = p.until("\x1b[38;2;178;186;198m");
+    assert!(!pulse.contains("\x1b[2J") && !pulse.contains("@example"));
+    p.key("r");
+    p.until("2 ready");
+    p.key("b");
+    p.until("━");
+    p.key("q");
+    let out = p.finish(0);
+    assert!(out.contains("\x1b[4m\x1b[1;38;2;255;255;255mLimits"));
+    assert!(out.contains("\x1b[1;38;2;255;255;255m› "));
+    assert!(out.contains("\x1b[1;38;2;255;255;255mcodex-relay"));
+    assert_eq!(
+        out.matches("\x1b[?2026h").count(),
+        out.matches("\x1b[?2026l").count()
+    );
+    assert!(!out.contains("\x1b[48;") && !out.contains("\x1b[3J"));
+}
+
 #[test]
 fn only_interrupted_checks_retry_and_recover_without_a_keypress() {
     let l = Lab::new();

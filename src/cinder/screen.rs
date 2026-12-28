@@ -6,7 +6,7 @@ use unicode_width::UnicodeWidthStr;
 
 pub const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-fn mix(a: u32, b: u32, k: f32) -> u32 {
+pub fn mix(a: u32, b: u32, k: f32) -> u32 {
     let mut rgb = 0;
     for n in [16, 8, 0] {
         let x = ((a >> n) & 255) as f32;
@@ -14,6 +14,15 @@ fn mix(a: u32, b: u32, k: f32) -> u32 {
         rgb |= ((x + (y - x) * k).round() as u32) << n;
     }
     rgb
+}
+
+/// The account browser staggers the same highlight across multiple captions.
+pub fn caption_light(age: f32, width: usize, column: usize, softness: f32) -> u32 {
+    let gleam = age * 0.52 * (width + 12) as f32 - 6.;
+    let dist = (gleam - column as f32).abs();
+    let pulse = (1. - dist / 4.5).max(0.).powi(2);
+    let strength = pulse * (1. - softness) + 0.64 * super::ease(0., 1., pulse) * softness;
+    mix(0xb2bac6, 0xf4f8ff, strength)
 }
 
 pub fn ramp(stops: [u32; 6]) -> [u32; 256] {
@@ -117,14 +126,13 @@ impl<'a> Style<'a> {
             return out;
         }
         let fade = self.fade * self.exposure;
-        let gleam = (self.age * 0.52) * (s.width() + 12) as f32 - 6.;
+        let width = s.width();
         let mut prev = None;
         for (i, c) in s.chars().enumerate() {
-            let dist = (gleam - i as f32).abs();
             let color = match c {
                 '0'..='9' | '→' => accent,
                 '·' => 0x74808c,
-                _ => mix(0xb2bac6, 0xf4f8ff, (1. - dist / 4.5).max(0.).powi(2)),
+                _ => caption_light(self.age, width, i, 0.),
             };
             let rgb = mix(self.dim_ink, color, fade);
             if prev != Some(rgb) {

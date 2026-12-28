@@ -228,7 +228,8 @@ Run `codex-relay account list`. Here profile 1 is working on `web` and profile 2
 | --- | --- |
 | `Tab` | Switch between limits and accounts |
 | `↑` `↓` · `Enter` | Select a profile and inspect its details |
-| `w` | Toggle countdowns and local reset dates |
+| `w` | On Limits, switch between countdowns and local reset times. On Accounts, switch between paid dates and days left |
+| `b` | Toggle bars beside the percentages when the countdown view has room |
 | `r` · `R` · `q` | Retry unresolved checks or refresh, force a full refresh, quit |
 
 If a connection drops, the interactive list shows `RETRYING` and checks only unresolved profiles. The delay starts at 2 seconds and grows to 5, 10 and 20 seconds when no new results arrive. Each pass that resolves a profile resets the delay to 2 seconds. After four consecutive retries without progress, the list shows `NETWORK`, `TIMEOUT` or `UNVERIFIED`. Press `r` to retry those profiles immediately. When all checks are complete, `r` refreshes the whole list. You can always press `R` to refresh everything or `q` to quit.
@@ -236,6 +237,18 @@ If a connection drops, the interactive list shows `RETRYING` and checks only unr
 A dim percentage such as `~80%` comes from a recent check. The footer shows when the snapshot was saved. Relay hides these estimates after two minutes or when a reset is due. Only a fresh response can mark a profile `READY`.
 
 Email addresses appear in the accounts tab and details. Piping `codex-relay account list` produces a plain limits table with a shorter retry schedule.
+
+#### Subscription dates
+
+The Accounts tab shows the plan, email and **Paid until**. Codex CLI's account and limits responses do not provide the subscription end date. To track known dates locally, save a JSON object in `~/.config/codex-relay/paid-until.json` with one entry per email address.
+
+```json
+{
+  "demo@example.org": "2027-01-15"
+}
+```
+
+Use `YYYY-MM-DD` and update the entry after renewal. Relay counts local calendar days and highlights dates within three days or already past. A dash means there is no valid date for that signed-in email. These dates stay out of the limits cache and have no effect on profile selection.
 
 ### Model and reasoning effort
 

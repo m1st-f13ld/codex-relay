@@ -21,11 +21,11 @@ use std::{
 };
 use unicode_width::UnicodeWidthStr;
 
-const DIM: u8 = 2;
-const CYAN: u8 = 36;
-const RED: u8 = 31;
-const GREEN: u8 = 32;
-const YELLOW: u8 = 33;
+mod panel;
+mod subscriptions;
+use panel::{DIM, GREEN, Palette, RED, SILVER, TEXT, YELLOW};
+use subscriptions::{Subscriptions, Term};
+
 const RETRY_DELAYS: [u64; 4] = [2, 5, 10, 20];
 
 // Only the renderer sees old percentages. Neither occupancy nor the launch
@@ -91,13 +91,6 @@ impl Refresh {
     }
 }
 
-fn paint(s: &str, style: u8, color: bool) -> String {
-    if color && style > 0 && !s.trim().is_empty() {
-        format!("\x1b[{style}m{s}\x1b[0m")
-    } else {
-        s.to_owned()
-    }
-}
 pub fn duration(delta: f64) -> String {
     if delta <= 0. {
         return "now".into();
@@ -114,6 +107,8 @@ pub fn duration(delta: f64) -> String {
     };
     if minor == 0 {
         format!("{major}{a}")
+    } else if hours < 24 {
+        format!("{major}h {minor:02}m")
     } else {
         format!("{major}{a} {minor}{b}")
     }
@@ -124,7 +119,7 @@ struct Period {
     left: String,
     relative: String,
     local: String,
-    tint: u8,
+    tint: u32,
 }
 impl Period {
     fn previous(window: Option<Window>) -> Self {
@@ -148,7 +143,7 @@ impl Period {
         p.left = format!("{left}%");
         p.tint = match left {
             0 => RED,
-            1..=25 => YELLOW,
+            1..=24 => YELLOW,
             _ => GREEN,
         };
         let Some(at) = w.reset() else { return p };
@@ -177,6 +172,8 @@ struct Cursor {
     accounts: bool,
     dates: bool,
     detail: bool,
+    days: bool,
+    bars: bool,
 }
 impl Cursor {
     fn handle(&mut self, key: Key, n: usize) {
@@ -186,10 +183,13 @@ impl Cursor {
                 self.detail = false;
             }
             Key::Char('w') => {
-                self.dates = !self.dates;
-                self.accounts = false;
-                self.detail = false;
+                if self.accounts {
+                    self.days = !self.days;
+                } else {
+                    self.dates = !self.dates;
+                }
             }
+            Key::Char('b') if !self.accounts && !self.dates => self.bars = !self.bars,
             Key::Enter | Key::Esc => self.detail = !self.detail,
             Key::Down | Key::Char('j') => self.index = (self.index + 1) % n,
             Key::Up | Key::Char('k') => self.index = (self.index + n - 1) % n,
@@ -203,10 +203,11 @@ impl Cursor {
 struct Account {
     id: String,
     status: &'static str,
-    tint: u8,
+    tint: u32,
     project: String,
     plan: String,
     email: String,
+    paid: Option<Term>,
     short: Period,
     week: Period,
     note: String,
@@ -220,7 +221,7 @@ impl Account {
         } else if live.ready.iter().any(|r| r == name) {
             ("READY", GREEN)
         } else if live.reserved.contains(name) {
-            ("RESERVED", CYAN)
+            ("RESERVED", SILVER)
         } else {
             match row.status {
                 State::Checking => ("CHECKING", DIM),
@@ -229,7 +230,7 @@ impl Account {
                 State::Limit => ("LIMIT", RED),
                 State::Login => ("SIGN IN", RED),
                 State::Api => ("API KEY", DIM),
-                _ if retrying && row.status.retry() => ("RETRYING", CYAN),
+                _ if retrying && row.status.retry() => ("RETRYING", SILVER),
                 State::Network => ("NETWORK", YELLOW),
                 State::Timeout => ("TIMEOUT", YELLOW),
                 _ => ("UNVERIFIED", DIM),
@@ -257,12 +258,13 @@ impl Account {
             project: busy.map(|s| clean(s)).unwrap_or_default(),
             plan: field(&row.plan),
             email: field(&row.email),
+            paid: None,
             short: Period::new(row.primary, false, ts),
             week: Period::new(row.secondary, true, ts),
             note,
         }
     }
-    fn details(&self, width: usize, color: bool) -> Vec<String> {
+    fn details(&self, width: usize, ink: Palette, accounts: bool) -> Vec<String> {
         let mut lines = vec![];
         let indent = width.saturating_sub(8).clamp(1, 11);
         let mut field = |label: &str, value: &str| {
@@ -281,16 +283,23 @@ impl Account {
                     break;
                 }
                 let (part, rest) = value.split_at(end);
-                let tint = if label == "Status" { self.tint } else { 0 };
-                lines.push(paint(&prefix, DIM, color) + &paint(part, tint, color));
+                let tint = if label == "Status" { self.tint } else { TEXT };
+                lines.push(ink.paint(&prefix, DIM, false) + &ink.paint(part, tint, false));
                 prefix = " ".repeat(indent);
                 value = rest;
             }
         };
         field("Status", self.status);
-        field("Project", &self.project);
+        if !accounts {
+            field("Project", &self.project);
+        }
         field("Plan", &self.plan);
         field("Email", &self.email);
+        if let Some(paid) = &self.paid {
+            field("Paid until", &format!("{}  ({})", paid.date, paid.left));
+        } else if accounts {
+            field("Paid until", "—");
+        }
         for (label, period) in [("5h left", &self.short), ("Week left", &self.week)] {
             field(label, &period.left);
             if !period.local.is_empty() {
@@ -305,92 +314,18 @@ impl Account {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Col {
-    Id,
-    Status,
-    Project,
-    Plan,
-    Email,
-    Short,
-    ShortReset,
-    Week,
-    WeekReset,
-    Back,
-}
-impl Col {
-    fn label(self, compact: bool, dates: bool) -> &'static str {
-        match self {
-            Self::Id => "ID",
-            Self::Status => "STATUS",
-            Self::Project => "PROJECT",
-            Self::Plan => "PLAN",
-            Self::Email => "EMAIL",
-            Self::Short => {
-                if compact {
-                    "5H"
-                } else {
-                    "5H LEFT"
-                }
-            }
-            Self::Week => {
-                if compact {
-                    "WEEK"
-                } else {
-                    "WEEK LEFT"
-                }
-            }
-            Self::ShortReset | Self::WeekReset => {
-                if compact {
-                    "RESET"
-                } else if dates {
-                    "RESET AT"
-                } else {
-                    "RESET IN"
-                }
-            }
-            Self::Back => {
-                if dates {
-                    "BACK AT"
-                } else {
-                    "BACK IN"
-                }
-            }
-        }
-    }
-    fn cell(self, a: &Account, dates: bool) -> (&str, u8) {
-        match self {
-            Self::Id => (&a.id, if a.id.starts_with('*') { CYAN } else { 0 }),
-            Self::Status => (a.status, a.tint),
-            Self::Project => (&a.project, 0),
-            Self::Plan => (&a.plan, 0),
-            Self::Email => (&a.email, 0),
-            Self::Short => (&a.short.left, a.short.tint),
-            Self::Week => (&a.week.left, a.week.tint),
-            Self::ShortReset => (a.short.reset(dates), DIM),
-            Self::WeekReset => (a.week.reset(dates), DIM),
-            Self::Back => (
-                if a.week.left == "0%" {
-                    a.week.reset(dates)
-                } else if a.short.left == "0%" {
-                    a.short.reset(dates)
-                } else {
-                    ""
-                },
-                DIM,
-            ),
-        }
-    }
-}
 struct View {
     rows: Vec<Account>,
-    footer: Vec<String>,
+    summary: String,
+    counts: Vec<(String, u32)>,
+    notice: String,
+    previous: Option<String>,
     pending: bool,
     unresolved: bool,
-    color: bool,
+    ink: Palette,
 }
 impl View {
-    fn new(rows: &[Row], live: &Availability, ts: f64, color: bool, refresh: &Refresh) -> Self {
+    fn new(rows: &[Row], live: &Availability, ts: f64, ink: Palette, refresh: &Refresh) -> Self {
         let mut previous = None;
         let accounts: Vec<_> = rows
             .iter()
@@ -412,263 +347,56 @@ impl View {
             .map(Row::name)
             .collect();
         let pending = rows.iter().filter(|r| r.status == State::Checking).count();
-        let mut footer = vec![];
-        if pending > 0 {
-            footer.push(format!(
+        let checking = pending > 0 || (refresh.pending() && !errors.is_empty());
+        let summary = if pending > 0 {
+            format!(
                 "Checking accounts…  {}/{}",
                 rows.len() - pending - errors.len(),
                 rows.len()
-            ));
+            )
+        } else if let Some(name) = live.ready.first() {
+            format!("Next → {name}")
+        } else if checking {
+            "Checking accounts…".into()
         } else {
-            let mut info = vec![live.ready.first().map_or_else(
-                || {
-                    if refresh.pending() && !errors.is_empty() {
-                        "Checking accounts…".to_owned()
-                    } else {
-                        "No ready accounts".to_owned()
-                    }
-                },
-                |name| format!("Next → {name}"),
-            )];
-            if !live.current.is_empty() {
-                info.push("* current".into())
-            }
-            for tag in ["READY", "BUSY", "LIMIT", "RESERVED"] {
-                let n = accounts.iter().filter(|r| r.status.ends_with(tag)).count();
-                if n > 0 {
-                    info.push(format!(
-                        "{n} {}",
-                        if tag == "LIMIT" {
-                            "limited".into()
-                        } else {
-                            tag.to_lowercase()
-                        }
-                    ));
-                }
-            }
-            footer.push(info.join("  ·  "));
-            if !errors.is_empty() {
-                let label = if refresh.pending() {
-                    refresh.message()
-                } else {
-                    "Limits not confirmed  ·  r to retry".into()
-                };
-                footer.push(format!("{label}  ·  {}", errors.join(", ")));
+            "No ready accounts".into()
+        };
+        let mut counts = Vec::new();
+        if !live.current.is_empty() {
+            counts.push(("* current".into(), DIM));
+        }
+        for (tag, label, tint) in [
+            ("READY", "ready", GREEN),
+            ("BUSY", "busy", YELLOW),
+            ("LIMIT", "limited", RED),
+            ("RESERVED", "reserved", SILVER),
+            ("RETRYING", "retrying", SILVER),
+        ] {
+            let n = accounts.iter().filter(|r| r.status.ends_with(tag)).count();
+            if n != 0 {
+                counts.push((format!("{n} {label}"), tint));
             }
         }
-        if let Some(time) = previous {
-            footer
-                .last_mut()
-                .unwrap()
-                .push_str(&format!("  ·  ~ last known at {time}"));
-        }
+        let notice = if errors.is_empty() || pending > 0 {
+            String::new()
+        } else if refresh.pending() {
+            refresh.message()
+        } else {
+            format!(
+                "Limits not confirmed  ·  r to retry  ·  {}",
+                errors.join(", ")
+            )
+        };
         Self {
             rows: accounts,
-            footer,
-            pending: pending > 0 || (refresh.pending() && !errors.is_empty()),
+            summary,
+            counts,
+            notice,
+            previous,
+            pending: checking,
             unresolved: !errors.is_empty(),
-            color,
+            ink,
         }
-    }
-    fn table(&self, width: usize, cursor: &Cursor) -> Vec<String> {
-        use Col::*;
-        let dates = cursor.dates;
-        let has_project = self.rows.iter().any(|r| !r.project.is_empty());
-        let layouts: &[(&[Col], bool)] = if cursor.accounts {
-            &[
-                (&[Id, Status, Plan, Email], false),
-                (&[Id, Plan, Email], true),
-                (&[Id, Email], true),
-            ]
-        } else {
-            &[
-                (
-                    &[Id, Status, Project, Short, ShortReset, Week, WeekReset],
-                    false,
-                ),
-                (
-                    &[Id, Status, Project, Short, ShortReset, Week, WeekReset],
-                    true,
-                ),
-                (&[Id, Status, Project, Short, Week, Back], true),
-                (&[Id, Status, Short, Week, Back], true),
-                (&[Id, Status, Short, Week], true),
-                (&[Id, Status], true),
-            ]
-        };
-        for (i, &(cols, compact)) in layouts.iter().enumerate() {
-            let mut sizes: Vec<_> = cols
-                .iter()
-                .copied()
-                .filter(|c| *c != Project || has_project)
-                .map(|c| {
-                    let label = c.label(compact, dates);
-                    let mut w = self
-                        .rows
-                        .iter()
-                        .map(|r| c.cell(r, dates).0.width())
-                        .fold(label.len(), usize::max);
-                    if c == Id {
-                        w = w.min((width / 4).clamp(3, 18));
-                    }
-                    (c, label, w)
-                })
-                .collect();
-            let total = sizes.iter().map(|c| c.2).sum::<usize>();
-            let gaps = sizes.len() - 1;
-            let gap = if total + gaps * 2 <= width { 2 } else { 1 };
-            let extra = (total + gap * gaps).saturating_sub(width);
-            if extra > 0 && i + 1 < layouts.len() {
-                continue;
-            }
-            if extra > 0 {
-                if sizes[0].2 + gap >= width {
-                    sizes.truncate(1);
-                    sizes[0].2 = width;
-                } else if let Some(last) = sizes.last_mut() {
-                    last.2 = last.2.saturating_sub(extra);
-                }
-            }
-            let line = |row: Option<&Account>| {
-                let mut parts = vec![];
-                for &(col, label, w) in &sizes {
-                    let (value, tint) = row.map_or((label, 1), |a| col.cell(a, dates));
-                    let value = clip(value, w);
-                    let pad = " ".repeat(w.saturating_sub(value.width()));
-                    let cell = paint(&value, tint, self.color);
-                    parts.push(if matches!(col, Status | Project | Plan | Email) {
-                        cell + &pad
-                    } else {
-                        pad + &cell
-                    });
-                }
-                parts.join(&" ".repeat(gap)).trim_end().to_owned()
-            };
-            return std::iter::once(line(None))
-                .chain(self.rows.iter().map(|a| line(Some(a))))
-                .collect();
-        }
-        unreachable!()
-    }
-    fn frame(&self, width: usize, height: usize, c: &Cursor, age: u64) -> Vec<String> {
-        let current = &self.rows[c.index];
-        let action = if self.unresolved {
-            "r retry  R all"
-        } else {
-            "r refresh"
-        };
-        let (mut title, mut help) = if c.detail {
-            (
-                format!("Account {}", current.id.trim_start_matches('*')),
-                format!("↑↓ accounts   Enter back   {action}   q quit"),
-            )
-        } else {
-            let tabs = if c.accounts {
-                " Limits   [Accounts]"
-            } else {
-                "[Limits]   Accounts"
-            };
-            let toggle = if c.accounts {
-                ""
-            } else if c.dates {
-                "w timers  "
-            } else {
-                "w dates  "
-            };
-            (
-                format!("{tabs}   ·   {} profiles", self.rows.len()),
-                format!("Tab switch  ↑↓ select  Enter details  {toggle}{action}  q quit"),
-            )
-        };
-        if !self.pending {
-            let t = if age < 60 {
-                format!("{age}s")
-            } else {
-                format!("{}m", age / 60)
-            };
-            for info in [format!("  ·  Checked {t} ago"), format!("  {t}")] {
-                if title.width() + info.width() <= width {
-                    title.push_str(&info);
-                    break;
-                }
-            }
-        }
-        if help.width() > width {
-            let action = if self.unresolved { "r retry" } else { action };
-            help = if c.detail {
-                format!("↑↓  Enter back  {action}  q quit")
-            } else if c.accounts {
-                format!("Tab  ↑↓  Enter  {action}  q quit")
-            } else {
-                format!(
-                    "Tab  ↑↓  Enter  w {}  {action}  q quit",
-                    if c.dates { "timers" } else { "dates" }
-                )
-            };
-        }
-        if help.width() > width {
-            help = "q quit  Tab  ↑↓  Enter  w  r".into();
-        }
-        let mut out = vec![paint(&clip(&title, width), 1, self.color)];
-        if height >= 7 {
-            out.push(String::new());
-        }
-        if c.detail {
-            out.extend(current.details(width, self.color));
-        } else if width >= 3 {
-            let table = self.table(width - 2, c);
-            let count = height.saturating_sub(5 + self.footer.len()).max(1);
-            let top = c
-                .index
-                .saturating_sub(count / 2)
-                .min(self.rows.len().saturating_sub(count));
-            if height >= 4 {
-                out.push(format!("  {}", table[0]));
-            }
-            for (i, row) in table.iter().skip(1).enumerate().skip(top).take(count) {
-                out.push(
-                    if i == c.index {
-                        paint("> ", CYAN, self.color)
-                    } else {
-                        "  ".into()
-                    } + row,
-                );
-            }
-            if height >= 7 {
-                if out.len() + self.footer.len() + 1 < height {
-                    out.push(String::new());
-                }
-                for (i, msg) in self.footer.iter().enumerate() {
-                    let mut msg = msg.as_str();
-                    if i == 0 {
-                        while msg.width() > width {
-                            let Some((shorter, _)) = msg.rsplit_once("  ·  ") else {
-                                break;
-                            };
-                            msg = shorter;
-                        }
-                    }
-                    out.push(paint(
-                        &clip(msg, width),
-                        if i > 0 && self.pending {
-                            CYAN
-                        } else if i > 0 {
-                            YELLOW
-                        } else if self.pending {
-                            DIM
-                        } else {
-                            CYAN
-                        },
-                        self.color,
-                    ));
-                }
-            }
-        }
-        out.truncate(height.saturating_sub(1).max(1));
-        if height > 1 {
-            out.push(paint(&clip(&help, width), DIM, self.color));
-        }
-        out
     }
 }
 
@@ -703,23 +431,24 @@ fn browse(app: &App) -> Result<()> {
             let mut checked = Instant::now();
             let mut external = activity::Busy::new();
             let mut expires = checked;
+            let mut subscriptions = Subscriptions::default();
+            let ink = Palette::detect();
             while !probe::cancelled(stop) {
                 let catalog = app.catalog()?;
                 ensure!(!catalog.is_empty(), "No profiles found.");
                 let stamp = probe::Inventory::get(app, &catalog);
                 reload |= inventory.as_ref() != Some(&stamp);
                 if reload || expires <= Instant::now() {
+                    subscriptions = Subscriptions::read();
                     external = activity::outside(app, &catalog, false)?;
                     expires = Instant::now() + Duration::from_secs(5);
                 }
                 let send = |data: &[Row], checks: &Refresh, when: Instant| {
-                    let view = View::new(
-                        data,
-                        &live(app, data, &external),
-                        now(),
-                        super::color(),
-                        checks,
-                    );
+                    let mut view = View::new(data, &live(app, data, &external), now(), ink, checks);
+                    let today = Local::now().date_naive();
+                    for (row, account) in data.iter().zip(&mut view.rows) {
+                        account.paid = subscriptions.lookup(&row.email, today);
+                    }
                     let _ = tx.send((view, when));
                 };
                 if reload || checks.next.is_some_and(|at| at <= Instant::now()) {
@@ -787,6 +516,10 @@ fn browse(app: &App) -> Result<()> {
         let handle = (|| -> Result<()> {
             let mut cursor = Cursor::default();
             let mut view: Option<(View, Instant)> = None;
+            let mut wave = panel::Wave::default();
+            let mut last_size = None;
+            let mut dirty = true;
+            let color = super::color();
             loop {
                 runtime::check()?;
                 while let Ok((new, checked)) = rx.try_recv() {
@@ -798,6 +531,8 @@ fn browse(app: &App) -> Result<()> {
                             .position(|r| r.id.trim_start_matches('*') == selected)
                             .unwrap_or(0);
                     }
+                    dirty = true;
+                    wave.update(&new);
                     view = Some((new, checked));
                 }
                 if worker.is_finished() {
@@ -805,14 +540,20 @@ fn browse(app: &App) -> Result<()> {
                 }
                 let (w, h) = super::size();
                 let w = w.saturating_sub(1);
-                let lines = view.as_ref().map_or_else(
-                    || vec![clip("Checking accounts…", w)],
-                    |(v, checked)| v.frame(w, h, &cursor, checked.elapsed().as_secs()),
-                );
-                screen.draw(&lines)?;
-                let Some(key) = super::read_key(80)? else {
+                let animate = !cursor.detail && wave.active();
+                if dirty || animate || last_size != Some((w, h)) {
+                    let lines = view.as_ref().map_or_else(
+                        || vec![clip("Checking accounts…", w)],
+                        |(v, checked)| v.frame(w, h, &cursor, checked.elapsed().as_secs(), &wave),
+                    );
+                    last_size = Some((w, h));
+                    screen.update(&lines, if color { last_size } else { None })?;
+                    dirty = false;
+                }
+                let Some(key) = super::read_key(if animate { 33 } else { 80 })? else {
                     continue;
                 };
+                dirty = true;
                 match key {
                     Key::Char('q' | 'Q') | Key::Cancel => break,
                     Key::Esc if !cursor.detail => break,
@@ -855,7 +596,7 @@ pub fn show(app: &App) -> Result<i32> {
             &rows,
             &live(app, &rows, &external),
             now(),
-            false,
+            Palette::Plain,
             &Refresh::default(),
         );
         let width = if io::stdout().is_terminal() {
@@ -863,11 +604,7 @@ pub fn show(app: &App) -> Result<i32> {
         } else {
             512
         };
-        writeln!(
-            io::stdout(),
-            "{}",
-            view.table(width, &Cursor::default()).join("\n")
-        )?;
+        writeln!(io::stdout(), "{}", view.plain(width).join("\n"))?;
     }
     Ok(0)
 }
@@ -915,16 +652,16 @@ mod tests {
             let at = checks.next.unwrap();
             assert!(at >= before + Duration::from_secs(seconds));
             assert!(at <= Instant::now() + Duration::from_secs(seconds));
-            let view = View::new(&rows, &Availability::default(), 0., true, &checks);
+            let view = View::new(&rows, &Availability::default(), 0., Palette::Rgb, &checks);
             assert!(view.pending);
             assert_eq!(view.rows[0].status, "RETRYING");
         }
         checks.finish(&rows);
         assert!(!checks.pending());
-        let view = View::new(&rows, &Availability::default(), 0., true, &checks);
+        let view = View::new(&rows, &Availability::default(), 0., Palette::Rgb, &checks);
         assert_eq!(view.rows[0].status, "NETWORK");
         assert_ne!(view.rows[0].tint, RED);
-        assert!(view.footer[1].contains("r to retry"));
+        assert!(view.notice.contains("r to retry"));
     }
     #[test]
     fn progress_on_the_last_retry_earns_more_time_for_the_remaining_profiles() {
@@ -947,7 +684,7 @@ mod tests {
     }
     #[test]
     fn relative_times() {
-        assert_eq!(duration(7300.), "2h 2m");
+        assert_eq!(duration(7300.), "2h 02m");
         assert_eq!(duration(0.), "now");
         assert_eq!(duration(255600.), "2d 23h");
         let w = Window {
@@ -956,6 +693,43 @@ mod tests {
         };
         assert!(Period::new(Some(w), false, 0.).local.is_empty());
     }
+    #[test]
+    fn values_start_under_their_headers_with_bounded_gaps() {
+        let mut data = vec![sample("1", 0., 0.), sample("2", 84., 13.)];
+        data[1].primary.as_mut().unwrap().resets_at = Some(11280.);
+        data[1].secondary.as_mut().unwrap().resets_at = Some(176400.);
+        let mut live = Availability::default();
+        live.busy.insert("2".into(), "web".into());
+        let view = View::new(&data, &live, 0., Palette::Plain, &Refresh::default());
+        for width in [60, 79, 98, 220] {
+            for bars in [false, true] {
+                let cursor = Cursor {
+                    bars,
+                    ..Cursor::default()
+                };
+                let lines = view.frame(width, 21, &cursor, 0, &panel::Wave::default());
+                let header = lines.iter().find(|s| s.contains("PROJECT")).unwrap();
+                let row = lines.iter().find(|s| s.contains("web")).unwrap();
+                let col = |s: &str, term: &str| s[..s.find(term).unwrap()].width();
+                for (label, value) in [
+                    ("5H LEFT", "16%"),
+                    ("RESET IN", "3h 08m"),
+                    ("WEEK LEFT", "87%"),
+                ] {
+                    assert_eq!(col(header, label), col(row, value));
+                }
+                assert_eq!(header.rfind("RESET IN").unwrap(), col(row, "2d 1h"));
+                let gap = col(header, "5H LEFT") - col(header, "PROJECT") - "PROJECT".len();
+                assert!((1..=3).contains(&gap));
+                assert_eq!(
+                    gap,
+                    col(header, "WEEK LEFT") - col(header, "RESET IN") - "RESET IN".len()
+                );
+                assert_eq!(bars && width >= 66, row.contains('━'));
+            }
+        }
+    }
+
     #[test]
     fn tabs_and_small_panes() {
         let mut data: Vec<_> = (1..=10).map(|i| sample(&i.to_string(), 0., 50.)).collect();
@@ -968,27 +742,29 @@ mod tests {
             ..Default::default()
         };
         live.busy.insert("4".into(), "東京".into());
-        let view = View::new(&data, &live, 0., false, &Refresh::default());
-        let out = view.table(95, &Cursor::default()).join("\n");
+        let view = View::new(&data, &live, 0., Palette::Plain, &Refresh::default());
+        let out = view.plain(95).join("\n");
         assert!(!out.contains("example.org"));
         assert!(out.contains("1h 55m") && out.contains("BUSY") && out.contains("READY"));
-        assert!(view.footer[1].contains("r to retry  ·  4"));
+        assert!(view.notice.contains("r to retry  ·  4"));
         for w in 1..130 {
-            for mode in 0..4 {
+            for mode in 0..6 {
                 let c = Cursor {
                     index: 9,
-                    accounts: mode == 1,
+                    accounts: mode == 1 || mode == 5,
                     detail: mode == 2,
                     dates: mode == 3,
+                    bars: mode == 4,
+                    days: mode == 5,
                 };
                 for h in [1, 4, 7, 12, 24] {
-                    let lines = view.frame(w, h, &c, 2);
+                    let lines = view.frame(w, h, &c, 2, &panel::Wave::default());
                     assert!(
                         lines.len() <= h && lines.iter().all(|s| s.width() <= w),
                         "{w} {lines:?}"
                     );
                     if w >= 32 && h >= 7 && !c.detail {
-                        assert!(lines.iter().any(|s| s.starts_with('>')));
+                        assert!(lines.iter().any(|s| s.trim_start().starts_with('>')));
                     }
                 }
             }

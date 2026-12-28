@@ -62,6 +62,11 @@ pub fn interactive() -> bool {
 pub fn color() -> bool {
     env::var_os("NO_COLOR").is_none()
 }
+pub fn truecolor() -> bool {
+    matches!(env::var("COLORTERM").as_deref(), Ok("truecolor" | "24bit"))
+        || env::var("TERM_PROGRAM").is_ok_and(|s| s.eq_ignore_ascii_case("ghostty"))
+        || env::var("TERM").is_ok_and(|s| s.contains("ghostty") || s.contains("direct"))
+}
 pub fn err(s: &str) {
     let mut stream = io::stderr().lock();
     let _ = stream.write_all(s.as_bytes());
@@ -124,7 +129,8 @@ pub const RESET: &str = concat!(
 );
 pub struct Screen {
     term: Option<Terminal>,
-    previous: String,
+    previous: Vec<String>,
+    size: Option<(usize, usize)>,
 }
 impl Screen {
     pub fn new() -> io::Result<Self> {
@@ -133,17 +139,46 @@ impl Screen {
         io::stdout().flush()?;
         Ok(Self {
             term: Some(term),
-            previous: String::new(),
+            previous: vec![],
+            size: None,
         })
     }
     pub fn draw(&mut self, rows: &[String]) -> io::Result<()> {
-        let out = format!("\x1b[H\x1b[2J{}", rows.join("\r\n"));
-        if out != self.previous {
-            let mut stream = io::stdout().lock();
-            stream.write_all(out.as_bytes())?;
-            stream.flush()?;
-            self.previous = out;
+        self.update(rows, None)
+    }
+    // In animated views, repaint only the changed rows. Resizing invalidates
+    // cursor positions, so the next update always starts with a clean screen.
+    pub fn update(&mut self, rows: &[String], size: Option<(usize, usize)>) -> io::Result<()> {
+        use std::fmt::Write as _;
+        if self.previous == rows && self.size == size {
+            return Ok(());
         }
+        let full = size.is_none() || self.size != size;
+        let mut out = String::new();
+        if size.is_some() {
+            out.push_str("\x1b[?2026h");
+        }
+        if full {
+            out.push_str("\x1b[H\x1b[2J");
+            out.push_str(&rows.join("\r\n"));
+        } else {
+            for i in 0..rows.len().max(self.previous.len()) {
+                if rows.get(i) != self.previous.get(i) {
+                    let _ = write!(out, "\x1b[{};1H\x1b[2K", i + 1);
+                    if let Some(row) = rows.get(i) {
+                        out.push_str(row);
+                    }
+                }
+            }
+        }
+        if size.is_some() {
+            out.push_str("\x1b[?2026l");
+        }
+        let mut stream = io::stdout().lock();
+        stream.write_all(out.as_bytes())?;
+        stream.flush()?;
+        rows.clone_into(&mut self.previous);
+        self.size = size;
         Ok(())
     }
 }

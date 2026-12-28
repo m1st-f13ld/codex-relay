@@ -1,18 +1,69 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="938" height="360" viewBox="0 0 938 360" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="480" viewBox="0 0 1120 480" role="img" aria-labelledby="title desc">
   <title id="title">codex-relay account list</title>
-  <desc id="desc">A synthetic four-profile example. Account 1 is busy on web, 2 has a five-hour limit, 3 and 4 are ready. Account 3 is selected.</desc>
-  <style>
-    text { font: 21px ui-monospace, 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace; fill: #c0caf5; white-space: pre }
-  </style>
-  <rect x="1" y="1" width="936" height="358" rx="17" fill="#16161e" stroke="#343547" stroke-width="2"/>
-  <g xml:space="preserve">
-  <text x="32" y="45"><tspan fill="#e0e6ff">[Limits]   Accounts   ·   4 profiles  ·  Checked 4s ago</tspan></text>
-  <text x="32" y="99">  <tspan fill="#e0e6ff">ID  STATUS    PROJECT  5H LEFT  RESET IN  WEEK LEFT  RESET IN</tspan></text>
-  <text x="32" y="133">   1  <tspan fill="#e0af68">BUSY</tspan><tspan fill="#c0caf5">      web          </tspan><tspan fill="#9ece6a">32%</tspan><tspan fill="#c0caf5">    </tspan><tspan fill="#949cbe">1h 24m</tspan><tspan fill="#c0caf5">        </tspan><tspan fill="#9ece6a">48%</tspan><tspan fill="#c0caf5">     </tspan><tspan fill="#949cbe">2d 5h</tspan></text>
-  <text x="32" y="167">   2  <tspan fill="#f7768e">5H LIMIT</tspan><tspan fill="#c0caf5">                </tspan><tspan fill="#f7768e">0%</tspan><tspan fill="#c0caf5">       </tspan><tspan fill="#949cbe">18m</tspan><tspan fill="#c0caf5">        </tspan><tspan fill="#9ece6a">68%</tspan><tspan fill="#c0caf5">    </tspan><tspan fill="#949cbe">4d 16h</tspan></text>
-  <text x="32" y="201"><tspan fill="#7dcfff">&gt; </tspan><tspan fill="#c0caf5"> 3  </tspan><tspan fill="#9ece6a">READY</tspan><tspan fill="#c0caf5">                  </tspan><tspan fill="#9ece6a">79%</tspan><tspan fill="#c0caf5">    </tspan><tspan fill="#949cbe">2h 46m</tspan><tspan fill="#c0caf5">        </tspan><tspan fill="#9ece6a">93%</tspan><tspan fill="#c0caf5">     </tspan><tspan fill="#949cbe">5d 5h</tspan></text>
-  <text x="32" y="235">   4  <tspan fill="#9ece6a">READY</tspan><tspan fill="#c0caf5">                  </tspan><tspan fill="#9ece6a">93%</tspan><tspan fill="#c0caf5">    </tspan><tspan fill="#949cbe">3h 59m</tspan><tspan fill="#c0caf5">        </tspan><tspan fill="#9ece6a">81%</tspan><tspan fill="#c0caf5">     </tspan><tspan fill="#949cbe">3d 6h</tspan></text>
-  <text x="32" y="291"><tspan fill="#7dcfff">Next → 3</tspan><tspan fill="#949cbe">  ·  2 ready  ·  1 busy  ·  1 limited</tspan></text>
-  <text x="32" y="329"><tspan fill="#949cbe">Tab switch  ↑↓ select  Enter details  w dates  r refresh  q quit</tspan></text>
+  <desc id="desc">Four sample profiles. The first is busy on web, the second is limited for 18 minutes, and profiles 3 and 4 are ready.</desc>
+  <rect width="100%" height="100%" rx="16" fill="#101114"/>
+  <g font-family="Menlo, Consolas, monospace" font-size="22" xml:space="preserve">
+    <path d="M136.0 88.0h79.5" stroke="#ffffff" stroke-width="2"/>
+    <text x="136.0" y="83.0" fill="#ffffff" font-weight="bold" textLength="79.5" lengthAdjust="spacingAndGlyphs">Limits</text>
+    <text x="268.5" y="83.0" fill="#979ead" textLength="106.0" lengthAdjust="spacingAndGlyphs">Accounts</text>
+    <text x="560.0" y="83.0" fill="#979ead" textLength="278.25" lengthAdjust="spacingAndGlyphs">Checked 0s ago   ·   </text>
+    <text x="838.25" y="83.0" fill="#f7f7ff" font-weight="bold" textLength="13.25" lengthAdjust="spacingAndGlyphs">4</text>
+    <text x="851.5" y="83.0" fill="#979ead" textLength="119.25" lengthAdjust="spacingAndGlyphs"> profiles</text>
+    <text x="162.5" y="143.0" fill="#979ead" font-weight="bold" textLength="26.5" lengthAdjust="spacingAndGlyphs">ID</text>
+    <text x="215.5" y="143.0" fill="#979ead" font-weight="bold" textLength="79.5" lengthAdjust="spacingAndGlyphs">STATUS</text>
+    <text x="348.0" y="143.0" fill="#979ead" font-weight="bold" textLength="92.75" lengthAdjust="spacingAndGlyphs">PROJECT</text>
+    <text x="467.25" y="143.0" fill="#979ead" font-weight="bold" textLength="92.75" lengthAdjust="spacingAndGlyphs">5H LEFT</text>
+    <text x="586.5" y="143.0" fill="#979ead" font-weight="bold" textLength="106.0" lengthAdjust="spacingAndGlyphs">RESET IN</text>
+    <text x="719.0" y="143.0" fill="#979ead" font-weight="bold" textLength="119.25" lengthAdjust="spacingAndGlyphs">WEEK LEFT</text>
+    <text x="864.75" y="143.0" fill="#979ead" font-weight="bold" textLength="106.0" lengthAdjust="spacingAndGlyphs">RESET IN</text>
+    <path d="M136.0 166.0h834.75" stroke="#303641" stroke-width="2"/>
+    <text x="175.75" y="203.0" fill="#d8dde5" textLength="13.25" lengthAdjust="spacingAndGlyphs">1</text>
+    <text x="215.5" y="203.0" fill="#ffc14d" textLength="53.0" lengthAdjust="spacingAndGlyphs">BUSY</text>
+    <text x="348.0" y="203.0" fill="#f7f7ff" textLength="39.75" lengthAdjust="spacingAndGlyphs">web</text>
+    <text x="467.25" y="203.0" fill="#b8ea56" textLength="39.75" lengthAdjust="spacingAndGlyphs">32%</text>
+    <text x="586.5" y="203.0" fill="#979ead" textLength="79.5" lengthAdjust="spacingAndGlyphs">1h 24m</text>
+    <text x="719.0" y="203.0" fill="#b8ea56" textLength="39.75" lengthAdjust="spacingAndGlyphs">48%</text>
+    <text x="864.75" y="203.0" fill="#979ead" textLength="66.25" lengthAdjust="spacingAndGlyphs">2d 5h</text>
+    <text x="175.75" y="233.0" fill="#d8dde5" textLength="13.25" lengthAdjust="spacingAndGlyphs">2</text>
+    <text x="215.5" y="233.0" fill="#ff636b" textLength="106.0" lengthAdjust="spacingAndGlyphs">5H LIMIT</text>
+    <text x="467.25" y="233.0" fill="#ff636b" font-weight="bold" textLength="26.5" lengthAdjust="spacingAndGlyphs">0%</text>
+    <text x="586.5" y="233.0" fill="#979ead" textLength="39.75" lengthAdjust="spacingAndGlyphs">18m</text>
+    <text x="719.0" y="233.0" fill="#b8ea56" textLength="39.75" lengthAdjust="spacingAndGlyphs">68%</text>
+    <text x="864.75" y="233.0" fill="#979ead" textLength="66.25" lengthAdjust="spacingAndGlyphs">3d 5h</text>
+    <text x="136.0" y="263.0" fill="#ffffff" font-weight="bold" textLength="26.5" lengthAdjust="spacingAndGlyphs">› </text>
+    <text x="175.75" y="263.0" fill="#ffffff" font-weight="bold" textLength="13.25" lengthAdjust="spacingAndGlyphs">3</text>
+    <text x="215.5" y="263.0" fill="#b8ea56" font-weight="bold" textLength="66.25" lengthAdjust="spacingAndGlyphs">READY</text>
+    <text x="467.25" y="263.0" fill="#b8ea56" font-weight="bold" textLength="39.75" lengthAdjust="spacingAndGlyphs">79%</text>
+    <text x="586.5" y="263.0" fill="#d8dde5" textLength="79.5" lengthAdjust="spacingAndGlyphs">2h 46m</text>
+    <text x="719.0" y="263.0" fill="#b8ea56" font-weight="bold" textLength="39.75" lengthAdjust="spacingAndGlyphs">93%</text>
+    <text x="864.75" y="263.0" fill="#d8dde5" textLength="66.25" lengthAdjust="spacingAndGlyphs">4d 5h</text>
+    <text x="175.75" y="293.0" fill="#d8dde5" textLength="13.25" lengthAdjust="spacingAndGlyphs">4</text>
+    <text x="215.5" y="293.0" fill="#b8ea56" textLength="66.25" lengthAdjust="spacingAndGlyphs">READY</text>
+    <text x="467.25" y="293.0" fill="#b8ea56" textLength="39.75" lengthAdjust="spacingAndGlyphs">93%</text>
+    <text x="586.5" y="293.0" fill="#979ead" textLength="79.5" lengthAdjust="spacingAndGlyphs">3h 59m</text>
+    <text x="719.0" y="293.0" fill="#b8ea56" textLength="39.75" lengthAdjust="spacingAndGlyphs">81%</text>
+    <text x="864.75" y="293.0" fill="#979ead" textLength="66.25" lengthAdjust="spacingAndGlyphs">5d 5h</text>
+    <path d="M136.0 316.0h834.75" stroke="#303641" stroke-width="2"/>
+    <text x="136.0" y="353.0" fill="#ffffff" font-weight="bold" textLength="106.0" lengthAdjust="spacingAndGlyphs">Next → 3</text>
+    <text x="281.75" y="353.0" fill="#b8ea56" textLength="92.75" lengthAdjust="spacingAndGlyphs">2 ready</text>
+    <text x="374.5" y="353.0" fill="#6c7483" textLength="39.75" lengthAdjust="spacingAndGlyphs"> · </text>
+    <text x="414.25" y="353.0" fill="#ffc14d" textLength="79.5" lengthAdjust="spacingAndGlyphs">1 busy</text>
+    <text x="493.75" y="353.0" fill="#6c7483" textLength="39.75" lengthAdjust="spacingAndGlyphs"> · </text>
+    <text x="533.5" y="353.0" fill="#ff636b" textLength="119.25" lengthAdjust="spacingAndGlyphs">1 limited</text>
+    <text x="825.0" y="353.0" fill="#ffffff" font-weight="bold" textLength="145.75" lengthAdjust="spacingAndGlyphs">codex-relay</text>
+    <text x="136.0" y="413.0" fill="#f7f7ff" font-weight="bold" textLength="39.75" lengthAdjust="spacingAndGlyphs">Tab</text>
+    <text x="189.0" y="413.0" fill="#979ead" textLength="53.0" lengthAdjust="spacingAndGlyphs">view</text>
+    <text x="268.5" y="413.0" fill="#f7f7ff" font-weight="bold" textLength="26.5" lengthAdjust="spacingAndGlyphs">↑↓</text>
+    <text x="308.25" y="413.0" fill="#979ead" textLength="79.5" lengthAdjust="spacingAndGlyphs">select</text>
+    <text x="414.25" y="413.0" fill="#f7f7ff" font-weight="bold" textLength="13.25" lengthAdjust="spacingAndGlyphs">↵</text>
+    <text x="440.75" y="413.0" fill="#979ead" textLength="53.0" lengthAdjust="spacingAndGlyphs">info</text>
+    <text x="520.25" y="413.0" fill="#f7f7ff" font-weight="bold" textLength="13.25" lengthAdjust="spacingAndGlyphs">w</text>
+    <text x="546.75" y="413.0" fill="#979ead" textLength="66.25" lengthAdjust="spacingAndGlyphs">dates</text>
+    <text x="639.5" y="413.0" fill="#f7f7ff" font-weight="bold" textLength="13.25" lengthAdjust="spacingAndGlyphs">b</text>
+    <text x="666.0" y="413.0" fill="#979ead" textLength="53.0" lengthAdjust="spacingAndGlyphs">bars</text>
+    <text x="745.5" y="413.0" fill="#f7f7ff" font-weight="bold" textLength="13.25" lengthAdjust="spacingAndGlyphs">r</text>
+    <text x="772.0" y="413.0" fill="#979ead" textLength="92.75" lengthAdjust="spacingAndGlyphs">refresh</text>
+    <text x="891.25" y="413.0" fill="#f7f7ff" font-weight="bold" textLength="13.25" lengthAdjust="spacingAndGlyphs">q</text>
+    <text x="917.75" y="413.0" fill="#979ead" textLength="53.0" lengthAdjust="spacingAndGlyphs">quit</text>
   </g>
 </svg>
