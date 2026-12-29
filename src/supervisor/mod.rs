@@ -9,7 +9,7 @@ use crate::{
     App,
     activity::Lease,
     args::{Client, Local},
-    history, power, probe,
+    folders, history, power, probe,
     profiles::Profile,
     runtime::{self, now},
     selection::{self, Request},
@@ -49,6 +49,7 @@ struct Launch<'a> {
     lease: &'a Lease,
     profile: &'a Profile,
     cwd: &'a Path,
+    directory: Option<&'a folders::Directory>,
     source: Option<&'a Conversation>,
     native: bool,
     interactive: bool,
@@ -69,7 +70,7 @@ impl Launch<'_> {
         let mut watch = Watch::begin(
             self.profile,
             self.cwd,
-            &self.app.locks,
+            self.app,
             self.lease,
             self.source,
             self.native,
@@ -130,6 +131,11 @@ impl Launch<'_> {
     ) -> Result<Attempt> {
         let _handoff = hud.before_client();
         runtime::check()?;
+        if self.directory.is_some_and(|dir| !dir.matches(self.cwd)) {
+            anyhow::bail!(
+                "Project folder changed during startup. Reopen the chat in its current folder."
+            )
+        }
         let saved = Terminal::save().ok();
         let mut child = cmd.spawn().context("Could not start the Codex CLI")?;
         let mut diagnostics = startup::Diagnostics::new(child.stderr.take());
@@ -226,7 +232,7 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
     } else {
         None
     };
-    let cwd = source
+    let mut cwd = source
         .as_ref()
         .map(|item| item.cwd.clone())
         .or_else(|| cli.cd.clone())
@@ -265,6 +271,9 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
     let mut pending = cli.requests.first().map_or("", String::as_str);
     let mut images = cli.image_flags.as_slice();
     let local_chat = !cli.remote() && matches!(cli.command.as_str(), "" | "resume");
+    let directory = local_chat
+        .then(|| folders::Directory::open(&cwd))
+        .transpose()?;
     let reconnect =
         hud.enabled && local_chat && use_choice && !cli.has_any(&["--ephemeral", "--worktree"]);
     if local_chat {
@@ -298,6 +307,20 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         else {
             return Ok(1);
         };
+        // A queued handoff can spend hours waiting for capacity. Rebuild any
+        // draft and the lease with the new path before the next client starts.
+        if started
+            && let Some(dir) = &directory
+            && let Some(new) = dir.moved(app, &cwd)?
+        {
+            drop(draft);
+            cwd = new;
+            hud.set_project(app.config.label(&cwd));
+            if let Some(item) = &mut source {
+                item.cwd = cwd.clone();
+            }
+            continue;
+        }
         // The published slot already counts as a protected window. Even
         // a failed history read before start() must release that ownership.
         if !started && !skip_power {
@@ -342,6 +365,7 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
                 eprintln!("New chat from local history  ·  account {preferred} → {name}");
             }
             let mut flags = cli.transfer_flags(
+                &cwd,
                 live,
                 live && choice.as_ref().is_some_and(model::Choice::has_effort),
             );
@@ -357,7 +381,13 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
             // The owner may have become available while the handoff waited.
             drop(draft);
             let argv = match &source {
-                Some(item) => cli.native_resume(&item.id),
+                Some(item) => {
+                    let mut argv = cli.native_resume(&item.id);
+                    if item.original != cwd && cli.cd.is_none() {
+                        argv.splice(..0, ["-C".into(), cwd.to_string_lossy().into_owned()]);
+                    }
+                    argv
+                }
                 None => cli.argv.clone(),
             };
             (argv, plan())
@@ -373,6 +403,7 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
             lease: &lease,
             profile,
             cwd: &cwd,
+            directory: directory.as_ref(),
             source: source.as_ref().or(batch.as_ref()),
             native: native || batch.is_some(),
             interactive,
@@ -386,7 +417,21 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
             None
         };
         naming.configure(&mut argv, cli, profile, &cwd);
-        let result = client.run(argv, &mut hud, naming, requested)?;
+        let mut result = client.run(argv, &mut hud, naming, requested)?;
+        if let Some(dir) = &directory {
+            match dir.moved(app, &cwd) {
+                Ok(Some(new)) => {
+                    cwd = new;
+                    hud.set_project(app.config.label(&cwd));
+                    for item in source.iter_mut().chain(result.limit.iter_mut()) {
+                        item.cwd = cwd.clone();
+                    }
+                }
+                Ok(None) => {}
+                Err(e) if result.limit.is_some() => return Err(e),
+                Err(e) => eprintln!("{}", ui::clean(&format!("{e:#}"))),
+            }
+        }
         let Some(saved) = result.limit else {
             // Clear only a completed local full-screen chat, never an error,
             // cancellation, account handoff, inline transcript or batch job.

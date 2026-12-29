@@ -5,7 +5,7 @@ mod messages;
 mod render;
 
 use crate::{
-    App, operations, runtime,
+    App, folders, operations, runtime,
     sessions::{self, Conversation},
 };
 use anyhow::{Context, Result, ensure};
@@ -15,7 +15,7 @@ pub(crate) use messages::user_input;
 use regex::Regex;
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     fs,
     hash::{DefaultHasher, Hasher},
     io::Read,
@@ -198,11 +198,11 @@ fn parse(
         }
         invalid!("Cannot identify the source conversation.")
     };
-    if id != item.id || cwd != item.cwd || !sessions::matches_file(&item.path, &id) {
+    if id != item.id || cwd != item.original || !sessions::matches_file(&item.path, &id) {
         invalid!("The conversation changed. Reopen the conversation picker.")
     }
     let mut buf = vec![];
-    let mut messages = Messages::new(folder, &id, frozen.map(|(_, path)| path));
+    let mut messages = Messages::new(folder, item, frozen.map(|(_, path)| path));
     // A changed prefix or an incompatible hasher after an upgrade is a cache
     // miss. The original private Markdown is still authoritative.
     let mut revision = DefaultHasher::new();
@@ -304,10 +304,12 @@ pub fn prepare<'a>(
     let mut chain = vec![];
     let mut seen = HashSet::new();
     let catalog = app.catalog()?;
+    let folders = folders::Index::load(app)?;
     let mut current = item.clone();
     let mut end_byte_offset = None;
     let mut saved: Option<Saved> = None;
     let mut warning = String::new();
+    let mut previous_folders = BTreeSet::new();
     loop {
         seen.insert(current.id.clone());
         let frozen = saved.as_ref().and_then(|s| s.source(&current.id));
@@ -318,6 +320,10 @@ pub fn prepare<'a>(
             break;
         };
         let link = doc.parent.take();
+        let recorded = folders.snapshot_folder(&current);
+        if recorded != current.cwd {
+            previous_folders.insert(recorded.to_owned());
+        }
         chain.push(doc);
         let Some(link) = link else { break };
         if seen.contains(&link.id) {
@@ -327,16 +333,23 @@ pub fn prepare<'a>(
         // Use the newest snapshot covering this ancestor, including its own
         // image copies. It can survive removal of older snapshots in the chain.
         if !saved.as_ref().is_some_and(|s| s.source(&link.id).is_some()) {
-            saved = saved_note(&link, folder.path(), &item.cwd)
+            // A previous handoff was written in the child's original folder.
+            // Validate the exact old header without changing the frozen note.
+            saved = saved_note(&link, folder.path(), recorded)
                 .map(|path| Saved::open(path, &link, chain.len()));
         }
         let unavailable = link.snapshot.as_ref().is_some_and(|p| p.is_absolute())
             && saved.as_ref().and_then(|s| s.source(&link.id)).is_none();
         let older = (!unavailable)
             .then(|| {
-                sessions::list(&catalog, sessions::Scope::Folder(&item.cwd), Some(&link.id))
-                    .into_iter()
-                    .next()
+                sessions::list(
+                    &catalog,
+                    &folders,
+                    sessions::Scope::Folder(&item.cwd),
+                    Some(&link.id),
+                )
+                .into_iter()
+                .next()
             })
             .flatten();
         let Some(older) = older else {
@@ -366,6 +379,12 @@ pub fn prepare<'a>(
         item.id,
         item.cwd.display()
     );
+    for old in previous_folders {
+        header += &format!(
+            "Прежний путь проекта — {}. Для файлов проекта используй текущую рабочую папку.\n\n",
+            old.display()
+        );
+    }
     let mut turns = vec![];
     let mut sources = vec![];
     let mut skipped = 0;

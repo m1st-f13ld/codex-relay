@@ -180,7 +180,7 @@ impl Choice {
     pub(super) fn saved(item: &Conversation) -> Option<Self> {
         let mut log = sessions::open_log(&item.path).ok()?;
         let (id, cwd, _) = sessions::read_meta(&mut log, false)?;
-        if id != item.id || cwd != item.cwd || !sessions::matches_file(&item.path, &id) {
+        if id != item.id || cwd != item.original || !sessions::matches_file(&item.path, &id) {
             return None;
         }
         let next = runtime::home()

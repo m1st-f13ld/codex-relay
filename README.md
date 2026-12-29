@@ -81,6 +81,7 @@ Run `codex` or `codex resume` for your usual profile. Run `codex-relay` for auto
 | Browse conversations in every folder | `codex-relay resume --all` |
 | Open the latest chat in a chain | `codex-relay resume "Night Train"` |
 | Open a particular part by ID or numbered title | `codex-relay resume "Night Train #2"` |
+| Reconnect chats after moving a project | `codex-relay --relocate ~/Projects/website ~/Projects/studio` |
 
 | Manage Relay | Command |
 | --- | --- |
@@ -116,7 +117,7 @@ To archive an additional profile, close its windows and run `codex-relay account
 
 Run `codex-relay resume` in a project folder or its parent. It searches all enabled profiles in that folder and its subfolders. Add `--all` to include every folder. The original `codex resume --all` does the same for your current Codex profile.
 
-From a parent folder, the picker shows the project beside each chat and opens the original working directory. To search only one directory, use `codex-relay -C ~/Projects/website resume`. With `-C`, the picker, `--last`, titles and IDs all use that exact directory.
+From a parent folder, the picker shows the project beside each chat and opens its working directory. To search only one directory, use `codex-relay -C ~/Projects/website resume`. With `-C`, the picker, `--last`, titles and IDs all use that exact directory.
 
 If multiple profiles contain the same chat ID, `codex-relay --account 2 resume <ID>` prefers the copy on profile 2. Without a profile selection, Relay uses the most recently modified matching copy.
 
@@ -147,6 +148,21 @@ For automatic naming, set `"english_titles": true` in [Configuration](#configura
 Relay skips the hint if you pass `--profile` or already have `developer_instructions`. When it adds the hint, Relay also passes `--no-daemon`. This selects the embedded mode required for per-chat instructions and avoids a startup warning in Codex CLI 0.179.0.
 
 </details>
+
+### Rename or move a project
+
+If you rename the open project folder on the same volume, Relay checks its identity at the next account switch or when the client exits. It follows the same directory to its new location. An already running Codex client may still use the old path until you reopen it.
+
+If you moved the project while Relay was closed, or an older version stopped during a switch, run these commands with your previous and current paths.
+
+```sh
+codex-relay --relocate ~/Projects/website ~/Projects/studio
+codex-relay -C ~/Projects/studio resume
+```
+
+The old path must be absent. Check that the destination is the same project before running `--relocate`. Relay reconnects existing conversations across enabled profiles, including those in matching subfolders. It skips missing subfolders and links to other directories. The command works offline and leaves project files, Codex logs, saved transcripts and titles unchanged.
+
+Relay records the affected chat IDs and the destination directory's identity in a private local index. New chats at a reused old path stay separate. After another move, use the most recent pair of paths. Workspace reservations for `--bound` clients are separate. [Release the reservation](#reserve-an-account-for-a-workspace) before moving a bound workspace.
 
 ### What happens during a switch
 
@@ -400,7 +416,7 @@ Automatic sleep protection runs in the background. Relay reports errors. To chec
 <details>
 <summary><strong>Where does my data live?</strong></summary>
 
-Profile `1` uses `~/.codex`. Additional profiles live in `~/.codex-accounts`. Profile `2` uses subfolder `1`, and `work` uses `work`. Relay keeps reservations in `.relay-locks`, local usage hints in `.relay-cache`, continuation notes in `.relay-history`, names and part numbers in `.relay-titles` and archived profiles in `.archive`. Keep these directories private.
+Profile `1` uses `~/.codex`. Additional profiles live in `~/.codex-accounts`. Profile `2` uses subfolder `1`, and `work` uses `work`. Relay keeps reservations in `.relay-locks`, local usage hints in `.relay-cache`, continuation notes in `.relay-history`, project moves in `.relay-folders`, names and part numbers in `.relay-titles` and archived profiles in `.archive`. Keep these directories private.
 
 Codex handles sign-in and usage checks. Relay stores no email addresses in the usage cache. Turning off `share_config` stops new links from being created. Existing links stay in place.
 

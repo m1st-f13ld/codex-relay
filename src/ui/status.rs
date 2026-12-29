@@ -80,6 +80,10 @@ impl Status {
         self.action.is_some()
     }
 
+    pub fn set_project(&mut self, project: String) {
+        self.project = clean(&project);
+    }
+
     pub fn begin(&mut self) {
         if self.animated {
             self.opening = true;

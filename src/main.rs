@@ -27,6 +27,7 @@ mod app_server;
 mod args;
 mod bindings;
 mod config;
+mod folders;
 mod history;
 mod login;
 mod operations;
@@ -52,6 +53,7 @@ Chats across profiles
   codex-relay resume --all        Browse every folder
   codex-relay resume --last       Continue the latest chat
   codex-relay resume <ID|name>    Open a chat or the latest part of a chain
+  codex-relay --relocate OLD NEW  Reconnect local chats after a folder move
 
 Relay tools
   codex-relay account list        Show limits and open windows
@@ -122,6 +124,7 @@ fn run() -> Result<i32> {
         }
         // Keep native help topics with Codex. Relay help never starts a client.
         Some("help") => match args[1].as_str() {
+            "relocate" => return folders::help(),
             "account" | "acc" => return profiles::help(&args[2..]),
             "demo" => return demo_help(),
             "nosleep" => return power::help(),
@@ -142,6 +145,7 @@ fn run() -> Result<i32> {
         }
         // Keep the old spelling from ever starting a real session.
         Some("--demo") => invalid!("{DEMO_USAGE}"),
+        Some("--relocate") => return folders::command(&args[1..]),
         Some("--all") if args.len() == 1 => {
             invalid!("Use codex-relay resume --all to browse chats in every folder.")
         }

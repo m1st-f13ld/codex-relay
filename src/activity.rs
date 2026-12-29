@@ -3,7 +3,7 @@ mod ranking;
 pub use ranking::{LOW_SHORT, Preference};
 
 use crate::{
-    App,
+    App, folders,
     probe::Row,
     profiles::Profile,
     runtime::{self, now},
@@ -248,8 +248,18 @@ pub fn occupancy(
         .filter(|id| !id.is_empty())
         .or_else(|| env::var("CODEX_SESSION_ID").ok())
         .unwrap_or_default();
+    // Older windows keep the lease they published before the rename.
+    let moves = std::cell::LazyCell::new(|| folders::Index::load(app).unwrap_or_default());
     for e in entries.iter().filter(|e| !e.account.is_empty()) {
-        busy.insert(e.account.clone(), project(app, &e.cwd));
+        let moved = if e.session.is_empty() || e.cwd.is_dir() {
+            None
+        } else {
+            moves.lookup(&e.session, &e.cwd)
+        };
+        busy.insert(
+            e.account.clone(),
+            project(app, moved.as_deref().unwrap_or(&e.cwd)),
+        );
         if !thread.is_empty() && e.session == thread {
             current = e.account.clone();
         }

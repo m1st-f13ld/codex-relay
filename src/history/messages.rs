@@ -1,7 +1,7 @@
 //! Merge adjacent representations of one visible message. A rollout can switch
 //! formats mid-turn, or end between the raw message and its completion event.
 use super::{Role, Turn};
-use crate::runtime;
+use crate::{runtime, sessions::Conversation};
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
@@ -233,18 +233,18 @@ pub(super) type Images = Vec<(tempfile::TempPath, PathBuf)>;
 pub(super) struct Messages<'a> {
     folder: &'a Path,
     previous: Option<&'a Path>,
-    id: &'a str,
+    item: &'a Conversation,
     serial: usize,
     staged: Images,
     current: Option<Message>,
     turns: Vec<Turn>,
 }
 impl<'a> Messages<'a> {
-    pub fn new(folder: &'a Path, id: &'a str, previous: Option<&'a Path>) -> Self {
+    pub fn new(folder: &'a Path, item: &'a Conversation, previous: Option<&'a Path>) -> Self {
         Self {
             folder,
             previous,
-            id,
+            item,
             serial: 0,
             staged: vec![],
             current: None,
@@ -281,7 +281,7 @@ impl<'a> Messages<'a> {
         let mut prefix = String::new();
         for (i, image) in msg.images.iter().enumerate() {
             self.serial += 1;
-            let stem = format!("image-{}-{}", self.id, self.serial);
+            let stem = format!("image-{}-{}", self.item.id, self.serial);
             let data = decode(&image.embedded).or_else(|| match self.previous {
                 // A clipboard filename can point at different content by now.
                 // An absent saved copy must stay unavailable.
@@ -289,7 +289,22 @@ impl<'a> Messages<'a> {
                     let path = dir.join(format!("{stem}.{ext}"));
                     local_image(&path)
                 }),
-                None => local_image(Path::new(&image.local)),
+                None => {
+                    let path = Path::new(&image.local);
+                    if self.item.original != self.item.cwd
+                        && let Ok(suffix) = path.strip_prefix(&self.item.original)
+                    {
+                        // Never read a replacement file from a reused old path
+                        // or follow an attachment through a link in the new tree.
+                        let moved = self.item.cwd.join(suffix);
+                        if moved.canonicalize().ok()? != moved {
+                            return None;
+                        }
+                        local_image(&moved)
+                    } else {
+                        local_image(path)
+                    }
+                }
             });
             let label = if let Some((ext, bytes)) = data {
                 let path = self.folder.join(format!("{stem}.{ext}"));

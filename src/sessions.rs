@@ -6,7 +6,7 @@ pub use names::Chain;
 use crate::{
     App, activity,
     args::{Client, Local},
-    history,
+    folders, history,
     profiles::Profile,
     runtime, ui,
 };
@@ -43,6 +43,8 @@ pub struct Conversation {
     pub id: String,
     pub account: String,
     pub path: PathBuf,
+    /// The rollout keeps its original cwd even when Relay opens a moved project.
+    pub original: PathBuf,
     pub cwd: PathBuf,
     pub title: String,
     pub chain: Chain,
@@ -95,11 +97,9 @@ pub fn metadata(reader: &mut impl BufRead, watch: bool) -> Option<(String, PathB
     if !is_id(id) || !cwd.is_absolute() {
         return None;
     }
-    Some((
-        id.to_ascii_lowercase(),
-        runtime::resolve(cwd, Path::new("/")),
-        m.clone(),
-    ))
+    // A former project path may now be a symlink into a different project.
+    // Consult the per-conversation move before resolving the recorded path.
+    Some((id.to_ascii_lowercase(), cwd.to_owned(), m.clone()))
 }
 pub fn matches_file(path: &Path, id: &str) -> bool {
     path.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
@@ -286,7 +286,12 @@ impl Scope<'_> {
     }
 }
 
-pub fn list(catalog: &[Profile], scope: Scope<'_>, lookup: Option<&str>) -> Vec<Conversation> {
+pub fn list(
+    catalog: &[Profile],
+    folders: &folders::Index,
+    scope: Scope<'_>,
+    lookup: Option<&str>,
+) -> Vec<Conversation> {
     let mut rows = vec![];
     for profile in catalog {
         let start = rows.len();
@@ -298,10 +303,13 @@ pub fn list(catalog: &[Profile], scope: Scope<'_>, lookup: Option<&str>) -> Vec<
             HashMap::new()
         };
         for (path, m) in rollouts(&profile.dir, lookup, 0.) {
-            let Some((id, cwd, meta)) = open_log(&path)
+            let Some((id, original, meta)) = open_log(&path)
                 .ok()
                 .and_then(|mut r| metadata(&mut r, false))
             else {
+                continue;
+            };
+            let Some(cwd) = folders.lookup(&id, &original) else {
                 continue;
             };
             if !matches_file(&path, &id) || !scope.includes(&cwd) {
@@ -319,6 +327,7 @@ pub fn list(catalog: &[Profile], scope: Scope<'_>, lookup: Option<&str>) -> Vec<
             rows.push(Conversation {
                 id,
                 cwd,
+                original,
                 account: profile.name.clone(),
                 path,
                 modified: modified(&m),
@@ -340,7 +349,7 @@ pub fn list(catalog: &[Profile], scope: Scope<'_>, lookup: Option<&str>) -> Vec<
 }
 
 pub fn browse(app: &App, scope: Scope<'_>, pin: &str) -> Result<Vec<Conversation>> {
-    let mut rows = list(&app.catalog()?, scope, None);
+    let mut rows = list(&app.catalog()?, &folders::Index::load(app)?, scope, None);
     // A pinned account limits the displayed rows, not the search for ancestors.
     // For duplicated logs prefer the pinned copy, otherwise the freshest one.
     let pinned: HashSet<_> = rows
@@ -388,7 +397,12 @@ pub fn request(app: &App, local: &Local, cli: &Client) -> Result<Option<Conversa
             } else {
                 Scope::All
             };
-            let mut lookup = list(&app.catalog()?, by_id, Some(&id));
+            let mut lookup = list(
+                &app.catalog()?,
+                &folders::Index::load(app)?,
+                by_id,
+                Some(&id),
+            );
             // The list is newest first. Prefer a copy on the requested
             // profile, while retaining the usual transfer path if absent.
             if let Some(i) = lookup.iter().position(|row| row.account == local.pin) {
@@ -425,7 +439,17 @@ pub fn request(app: &App, local: &Local, cli: &Client) -> Result<Option<Conversa
         row
     };
     if !item.cwd.is_dir() {
-        invalid!("The original folder is unavailable: {}", item.cwd.display())
+        invalid!(
+            "The original folder is unavailable: {}. If it moved, run codex-relay --relocate OLD NEW.",
+            item.cwd.display()
+        )
+    }
+    if folders::Index::load(app)?
+        .lookup(&item.id, &item.original)
+        .as_deref()
+        != Some(&item.cwd)
+    {
+        invalid!("The project folder changed. Reopen the conversation picker.")
     }
     if cli.cd.is_some() && item.cwd != folder {
         invalid!("The requested --cd differs from the conversation's saved folder.")

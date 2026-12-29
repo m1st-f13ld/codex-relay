@@ -18,6 +18,8 @@ mod bindings;
 mod continuity;
 #[path = "cli/drain.rs"]
 mod drain;
+#[path = "cli/folders.rs"]
+mod folders;
 #[path = "cli/history.rs"]
 mod history;
 #[path = "cli/install.rs"]

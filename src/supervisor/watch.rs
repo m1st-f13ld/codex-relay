@@ -2,8 +2,9 @@
 //! Never use a message string, an old limit, or a background task as a signal.
 use super::model::Selection;
 use crate::{
+    App,
     activity::{self, Lease},
-    history, operations,
+    folders, history, operations,
     profiles::{self, Profile},
     runtime::{self, now},
     sessions::{self, Conversation},
@@ -125,6 +126,7 @@ pub struct Watch<'a> {
     home: Option<(u64, u64)>,
     cwd: &'a Path,
     locks: &'a Path,
+    folders: Option<folders::Index>,
     source: Option<&'a str>,
     original: Option<(&'a Path, Option<FileState>)>,
     lease: &'a Lease,
@@ -187,7 +189,7 @@ impl<'a> Watch<'a> {
     pub fn begin(
         profile: &'a Profile,
         cwd: &'a Path,
-        locks: &'a Path,
+        app: &'a App,
         lease: &'a Lease,
         source: Option<&'a Conversation>,
         native: bool,
@@ -202,19 +204,21 @@ impl<'a> Watch<'a> {
         if let Some(item) = &mut tracked {
             let mut file = sessions::open_log(&item.path)?;
             if !files.contains_key(&item.path)
-                || !sessions::read_meta(&mut file, false)
-                    .is_some_and(|(id, dir, _)| id == item.id && dir == cwd)
+                || !sessions::read_meta(&mut file, false).is_some_and(|(id, dir, _)| {
+                    id == item.id && dir == item.original && item.cwd == cwd
+                })
             {
                 invalid!("The conversation changed before it could be opened.")
             }
             item.modified = start;
         }
-        let ignored = activity::open(&activity::entries(locks, false));
+        let ignored = activity::open(&activity::entries(&app.locks, false));
         let watch = Self {
             profile,
             home: profiles::identity(profile).ok(),
             cwd,
-            locks,
+            locks: &app.locks,
+            folders: folders::Index::load(app).ok(),
             source: source.map(|item| item.id.as_str()),
             original: source.filter(|_| !native).map(|item| {
                 let state = item
@@ -285,11 +289,20 @@ impl<'a> Watch<'a> {
             if m.len() <= offset || previous.is_some_and(|s| s.ino != m.ino()) {
                 continue;
             }
-            let Some((id, dir, meta)) = sessions::open_log(&path)
+            let Some((id, original, meta)) = sessions::open_log(&path)
                 .ok()
                 .and_then(|mut f| sessions::metadata(&mut f, true))
             else {
                 continue;
+            };
+            let dir = if old {
+                // A native /resume may have selected a pre-rename rollout.
+                let Some(dir) = self.folders.as_ref().and_then(|f| f.lookup(&id, &original)) else {
+                    continue;
+                };
+                dir
+            } else {
+                runtime::resolve(&original, Path::new("/"))
             };
             if dir != self.cwd || !sessions::matches_file(&path, &id) {
                 continue;
@@ -346,6 +359,7 @@ impl<'a> Watch<'a> {
             candidate = Some(Conversation {
                 id,
                 account: self.profile.name.clone(),
+                original,
                 cwd: dir,
                 path,
                 title: String::new(),

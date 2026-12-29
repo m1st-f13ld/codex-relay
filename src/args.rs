@@ -177,6 +177,7 @@ pub struct Client {
     pub cd: Option<PathBuf>,
     pub passthrough: bool,
     pub flags: Vec<String>,
+    cd_flag: Option<usize>,
     // Indices in flags, never in native argv or in an image/prompt.
     model_flags: Vec<std::ops::Range<usize>>,
     effort_flags: Vec<std::ops::Range<usize>>,
@@ -215,6 +216,9 @@ impl Client {
                     inline = Some(&arg[2..]);
                 }
                 let fresh = c.keys.insert(key.to_owned());
+                if key == "--relocate" {
+                    invalid!("Run codex-relay --relocate OLD NEW without any launch options.")
+                }
                 if matches!(key, "-h" | "--help" | "-V" | "--version") {
                     c.passthrough = true;
                 }
@@ -230,6 +234,7 @@ impl Client {
                         let dir = resolve(Path::new(raw), base);
                         value = dir.to_string_lossy().into_owned();
                         c.cd = Some(dir);
+                        c.cd_flag = Some(c.flags.len());
                     }
                     if matches!(key, "-c" | "--config") {
                         c.keys
@@ -385,8 +390,24 @@ impl Client {
         prefix
     }
     // A later /model selection can supersede even explicit startup options.
-    pub fn transfer_flags(&self, replace_model: bool, replace_effort: bool) -> Vec<String> {
+    pub fn transfer_flags(
+        &self,
+        cwd: &Path,
+        replace_model: bool,
+        replace_effort: bool,
+    ) -> Vec<String> {
         let mut flags = self.flags.clone();
+        // A switch may follow a live directory rename. Only rewrite the parsed
+        // directory option, never a prompt or another option with the same text.
+        if let Some(i) = self.cd_flag
+            && self.cd.as_deref() != Some(cwd)
+        {
+            if flags[i].starts_with("--cd=") {
+                flags[i] = format!("--cd={}", cwd.display());
+            } else {
+                flags[i + 1] = cwd.to_string_lossy().into_owned();
+            }
+        }
         let mut remove = vec![];
         if replace_model {
             remove.extend_from_slice(&self.model_flags);

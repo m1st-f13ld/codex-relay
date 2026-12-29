@@ -110,10 +110,12 @@ pub fn session(
     let [(path, stat)] = files.as_slice() else {
         return None;
     };
-    let (found, folder, meta) = sessions::metadata(&mut sessions::open_log(path).ok()?, false)?;
+    let (found, original, meta) = sessions::metadata(&mut sessions::open_log(path).ok()?, false)?;
+    let folder = runtime::resolve(&original, Path::new("/"));
     (found == id && folder == cwd && meta["source"] == "exec").then(|| sessions::Conversation {
         id: found,
         account: profile.name.clone(),
+        original,
         cwd: folder,
         path: path.clone(),
         non_interactive: true,
