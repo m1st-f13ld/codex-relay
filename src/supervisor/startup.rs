@@ -32,6 +32,7 @@ fn connection_error(output: &[u8]) -> bool {
     matches!(
         cause,
         "workspace routing discovery failed"
+            | "workspace routing discovery timed out"
             | "error sending request"
             | "request timed out"
             | "account/read timed out in TUI"
@@ -128,6 +129,8 @@ mod tests {
     fn only_a_final_network_error_on_the_account_handshake_is_retryable() {
         for error in [
             "Warning: deprecated config\r\nError: account/read failed: account/read failed: workspace routing discovery failed (code -32603)\r\n",
+            "Error: account/read failed: workspace routing discovery timed out",
+            "Error: account/read failed: account/read failed: workspace routing discovery timed out (code -32603)\n",
             "Error: account/read failed: workspace routing discovery failed",
             "Error: account/read failed: account/read failed: account/read failed: workspace routing discovery failed (code -32603)",
             "Error: account/read timed out in TUI",
@@ -140,6 +143,8 @@ mod tests {
             "Error: workspace routing discovery failed",
             "Error: account/read failed: invalid login (code -32603)",
             "Error: account/read failed: workspace routing discovery failed (code -32600)",
+            "Error: account/read failed: workspace routing discovery timed out (code -32600)",
+            "Error: thread/resume failed: workspace routing discovery timed out (code -32603)",
             "Error: account/read failed: workspace routing discovery failed\nError: cancelled",
             "Error: thread/resume failed: workspace routing discovery failed (code -32603)",
             "Debug: Error: account/read failed: workspace routing discovery failed",

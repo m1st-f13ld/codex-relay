@@ -20,6 +20,10 @@ fn intercept(l: &Lab, before_log: bool, script: &str) {
 }
 
 fn fail_first(l: &Lab, id: &str) {
+    fail_first_routing(l, id, "failed");
+}
+
+fn fail_first_routing(l: &Lab, id: &str, outcome: &str) {
     intercept(
         l,
         true,
@@ -30,7 +34,7 @@ if [[ $id == {id} && ! -e "$HOME/first-args" ]]; then
   print -ru2 -- 'Warning: -c/--config is deprecated for model_reasoning_effort. Save defaults in config.toml.'
   printf '%s' 'Error: account/read failed: account/read failed: workspace ' >&2
   /bin/sleep 0.05
-  print -ru2 -- 'routing discovery failed (code -32603)'
+  print -ru2 -- 'routing discovery {outcome} (code -32603)'
   exit 1
 fi"#
         ),
@@ -63,6 +67,22 @@ fn routing_failure_on_handoff_reuses_the_lease_prompt_and_transcript() {
     assert_eq!(out.matches("CLIENT 2").count(), 1);
     assert_eq!(l.activity("launches"), ["1", "2", "2"]);
     assert_eq!(l.activity("transitions"), ["1", "0"]);
+    assert_eq!(read(l.home.join("first-args")), read(l.home.join("args-2")));
+    assert!(l.argv("2").last().unwrap().contains(SID1));
+    assert_eq!(l.notes().len(), 1);
+    assert_eq!(l.count(), 0);
+}
+
+#[test]
+fn routing_timeout_during_full_screen_handoff_retries_the_same_continuation() {
+    let l = Lab::new();
+    l.shared();
+    l.limited(1, SID1);
+    l.emit(2, SID2, &[meta(SID2, &l.web), user("Continuation")]);
+    fail_first_routing(&l, "2", "timed out");
+    let out = Pty::start(&mut l.pinned("1", &[])).finish(0);
+    assert!(out.contains("workspace routing discovery timed out (code -32603)"));
+    assert_eq!(l.activity("launches"), ["1", "2", "2"]);
     assert_eq!(read(l.home.join("first-args")), read(l.home.join("args-2")));
     assert!(l.argv("2").last().unwrap().contains(SID1));
     assert_eq!(l.notes().len(), 1);

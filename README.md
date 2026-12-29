@@ -178,7 +178,7 @@ Once the wait ends, Relay checks profiles and prepares the transcript. A spinner
 For a local interactive chat or `resume`, Relay retries after 2, 5, 10 and 20 seconds. During an automatic switch after a usage limit, it keeps retrying every 30 seconds after that. Each delay starts when the previous check or launch fails.
 
 - While choosing a profile, Relay checks again if no account is ready and a network error or timeout left a candidate unverified. A queued transfer keeps its place.
-- If Codex exits during startup with a recognized network error from `account/read`, such as `workspace routing discovery failed`, Relay reopens the same profile with the same arguments, attachments and transcript. It keeps the account reserved and checks for changes to the profile and conversation logs before each retry.
+- If Codex exits during startup with a recognized network error from `account/read`, Relay reopens the same profile with the same arguments, attachments and transcript. This includes both `workspace routing discovery failed` and `workspace routing discovery timed out`. Relay keeps the account reserved and checks for changes to the profile and conversation logs before each retry.
 
 An internal error code such as `-32603` alone does not trigger a retry. Relay stops if it sees new activity or a change to the original log. The retry applies only to the initial account check, before a conversation starts. It never repeats commands within a chat, `exec`, `review`, remote sessions or workspace jobs.
 
