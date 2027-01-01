@@ -11,7 +11,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::atomic::{AtomicI32, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -142,6 +142,10 @@ pub fn remove(path: &Path) -> io::Result<()> {
 }
 /// The file descriptor owns the flock, including during a panic or an early return.
 pub fn mutex(dir: &Path, name: &str) -> Result<File> {
+    mutex_with_cancel(dir, name, None)
+}
+
+pub fn mutex_with_cancel(dir: &Path, name: &str, cancel: Option<&AtomicBool>) -> Result<File> {
     private_dir(dir)?;
     let file = OpenOptions::new()
         .create(true)
@@ -152,16 +156,36 @@ pub fn mutex(dir: &Path, name: &str) -> Result<File> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(dir.join(name))?;
     ensure!(file.metadata()?.is_file(), "Invalid lock file");
+    lock(file, true, cancel)
+}
+
+// A UI worker may never receive a process signal itself. Poll while waiting
+// so it can observe cancellation from the foreground terminal thread.
+pub fn lock(file: File, exclusive: bool, cancel: Option<&AtomicBool>) -> Result<File> {
+    let mode = if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
     loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        check_cancel(cancel)?;
+        if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
             return Ok(file);
         }
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(e.into());
+        let err = io::Error::last_os_error();
+        match err.kind() {
+            io::ErrorKind::Interrupted => check()?,
+            io::ErrorKind::WouldBlock if exclusive => pause(Duration::from_millis(20))?,
+            _ => return Err(err.into()),
         }
-        check()?;
     }
+}
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+    if let Some(flag) = cancel {
+        check()?;
+        ensure!(!flag.load(Ordering::Relaxed), "Cancelled.");
+    }
+    Ok(())
 }
 pub fn ready(fd: i32, timeout: Duration) -> io::Result<bool> {
     let mut pfd = libc::pollfd {
@@ -210,6 +234,14 @@ impl Drop for Helper {
 }
 
 pub fn capture(cmd: &mut Command, timeout: Duration) -> Result<(i32, String)> {
+    capture_with_cancel(cmd, timeout, None)
+}
+pub fn capture_with_cancel(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(i32, String)> {
+    check_cancel(cancel)?;
     let mut child = Helper(
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -221,6 +253,7 @@ pub fn capture(cmd: &mut Command, timeout: Duration) -> Result<(i32, String)> {
     let mut buf = [0u8; 32768];
     let deadline = Instant::now() + timeout;
     loop {
+        check_cancel(cancel)?;
         if Instant::now() >= deadline {
             bail!("Process timed out")
         }
@@ -237,6 +270,7 @@ pub fn capture(cmd: &mut Command, timeout: Duration) -> Result<(i32, String)> {
         }
     }
     loop {
+        check_cancel(cancel)?;
         if let Some(exit) = child.0.try_wait()? {
             return Ok((code(exit), String::from_utf8_lossy(&bytes).into_owned()));
         }

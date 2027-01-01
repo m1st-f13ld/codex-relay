@@ -30,6 +30,8 @@ mod launch;
 mod model;
 #[path = "cli/naming.rs"]
 mod naming;
+#[path = "cli/numbering.rs"]
+mod numbering;
 #[path = "cli/power.rs"]
 mod power;
 #[path = "cli/resume.rs"]

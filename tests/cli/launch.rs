@@ -256,17 +256,24 @@ fn a_login_status_check_does_not_restart_the_daemon() {
     l.run(&["account", "login", "2", "status"], 0);
     assert_eq!(l.activity("launches"), ["2"]);
     assert_eq!(&l.argv("2")[1..], ["login", "status"]);
+    assert!(l.activity("signins").is_empty());
+    assert!(l.activity("browser").is_empty());
     assert!(!l.base.join(".relay-cache").exists());
 }
 
 #[test]
-fn add_requires_an_explicit_sign_in_method_for_native_login() {
+fn native_login_requires_an_explicit_sign_in_method() {
     let l = Lab::new();
     for option in ["--", "status", "--unexpected"] {
         l.run(&["account", "add", "work", option], 2);
         assert!(!l.base.join("work").exists());
     }
+    for option in ["--", "--unexpected"] {
+        let out = l.run(&["account", "login", "2", option], 2);
+        assert!(out.contains("account login --help"));
+    }
     assert!(l.activity("launches").is_empty());
+    assert!(l.activity("signins").is_empty());
     assert!(l.activity("browser").is_empty());
 }
 
@@ -530,6 +537,20 @@ fn manual_profile_and_status_propagate() {
     assert_eq!(l.count(), 0);
 }
 #[test]
+fn explicit_auth_failures_stop_retries_but_network_errors_still_retry() {
+    let l = Lab::new();
+    l.status(["revoked", "deactivated", "route"]);
+    let table = l.run(&["account", "list"], 0);
+    assert!(
+        table.contains("SIGN IN") && table.contains("DEACTIVATED") && table.contains("NETWORK"),
+        "{table}"
+    );
+    assert!(!table.contains("revoked") && !table.contains("offline"));
+    let mut probes = l.activity("probes");
+    probes.sort();
+    assert_eq!(probes, ["1", "2", "3", "3", "3"]);
+}
+#[test]
 fn pipe_has_no_email_color_or_error_details() {
     let l = Lab::new();
     l.status(["ok", "error", "weekly"]);
@@ -706,7 +727,7 @@ fn login_clears_an_inherited_profile_and_invalidates_cache() {
     let l = Lab::new();
     l.run(&["account", "list"], 0);
     run(
-        l.cmd(&["account", "login", "1"])
+        l.cmd(&["account", "login", "1", "--device-auth"])
             .env("CODEX_HOME", l.profile(3))
             .env("CLIENT_EXIT", "8"),
         8,
@@ -722,7 +743,8 @@ fn daemon_restart_failure_has_the_right_exit_code() {
         run(l.cmd(&["account", "login", "2"]).env("DAEMON_EXIT", "8"), 8)
             .contains("daemon restart failed")
     );
-    assert_eq!(l.activity("launches"), ["2", "2"]);
+    assert_eq!(l.activity("signins"), ["2"]);
+    assert_eq!(l.activity("launches"), ["2"]);
     assert_eq!(&l.argv("2")[1..], ["app-server", "daemon", "restart"]);
 }
 #[test]
@@ -756,6 +778,10 @@ fn add_opens_one_incognito_window_for_the_new_profile() {
     assert_eq!(l.activity("signins"), ["4"]);
     assert!(l.profile(4).is_dir());
     assert!(l.activity("launches").is_empty());
+    assert_incognito_window(&l);
+    assert_eq!(l.count(), 0);
+}
+fn assert_incognito_window(l: &Lab) {
     assert_eq!(
         l.activity("browser"),
         [
@@ -768,7 +794,27 @@ fn add_opens_one_incognito_window_for_the_new_profile() {
             "https://auth.openai.com/oauth/authorize?state=fixture&param=x%2By"
         ]
     );
-    assert_eq!(l.count(), 0);
+}
+#[test]
+fn login_opens_one_incognito_window_and_restarts_only_the_selected_daemon() {
+    for name in ["1", "2", "work"] {
+        let l = Lab::new();
+        fs::create_dir(l.base.join("work")).unwrap();
+        l.run(&["account", "list"], 0);
+        let out = run(
+            l.cmd(&["account", "login", name])
+                .env("CODEX_HOME", l.profile(3)),
+            0,
+        );
+        assert!(out.contains(&format!("Signed in to account {name}.")));
+        assert!(!out.contains("state=fixture"));
+        assert_eq!(l.activity("signins"), [name]);
+        assert_incognito_window(&l);
+        assert_eq!(l.activity("launches"), [name]);
+        assert_eq!(&l.argv(name)[1..], ["app-server", "daemon", "restart"]);
+        assert!(!l.base.join(".relay-cache/profiles.json").exists());
+        assert_eq!(l.count(), 0);
+    }
 }
 #[test]
 fn failed_sign_in_does_not_launch_a_regular_browser_or_keep_a_profile() {
@@ -781,6 +827,9 @@ fn failed_sign_in_does_not_launch_a_regular_browser_or_keep_a_profile() {
         let l = Lab::new();
         let out = run(l.cmd(&["account", "add", "work"]).env(key, value), 1);
         assert!(!out.contains("private details") && !out.contains("https://"));
+        if value != "failed" {
+            assert!(out.contains("account add work --device-auth"));
+        }
         let args = l.activity("browser");
         assert_eq!(args.len(), 7 * attempts);
         assert_eq!(
@@ -793,7 +842,36 @@ fn failed_sign_in_does_not_launch_a_regular_browser_or_keep_a_profile() {
     }
 }
 #[test]
-fn explicit_login_methods_and_existing_profiles_use_the_native_cli() {
+fn failed_incognito_login_keeps_existing_history_and_never_opens_a_regular_window() {
+    for (key, value, attempts) in [
+        ("LOGIN_MODE", "refused", 0),
+        ("LOGIN_MODE", "bad-url", 0),
+        ("LOGIN_MODE", "failed", 1),
+        ("OPEN_EXIT", "1", 1),
+    ] {
+        let l = Lab::new();
+        let history = l.log(2, SID1, "Saved chat", &l.web);
+        let original = read(&history);
+        let out = run(l.cmd(&["account", "login", "2"]).env(key, value), 1);
+        assert!(!out.contains("private details") && !out.contains("https://"));
+        assert!(!out.contains("account add"));
+        if value != "failed" {
+            assert!(out.contains("account login 2 --device-auth"), "{out}");
+        }
+        if attempts == 1 {
+            assert_incognito_window(&l);
+        } else {
+            assert!(l.activity("browser").is_empty());
+        }
+        assert_eq!(l.activity("signins"), ["2"]);
+        assert!(l.activity("launches").is_empty());
+        assert_eq!(read(&history), original);
+        assert!(!l.base.join(".archive").exists());
+        assert_eq!(l.count(), 0);
+    }
+}
+#[test]
+fn explicit_login_methods_use_the_native_cli_for_new_and_existing_profiles() {
     let l = Lab::new();
     for (name, flag) in [
         ("work", "--device-auth"),
@@ -802,9 +880,13 @@ fn explicit_login_methods_and_existing_profiles_use_the_native_cli() {
     ] {
         l.run(&["account", "add", name, flag], 0);
         assert_eq!(&l.argv(name)[1..], ["login", flag]);
+        run(
+            l.cmd(&["account", "login", name, flag])
+                .env("CLIENT_EXIT", "7"),
+            7,
+        );
+        assert_eq!(&l.argv(name)[1..], ["login", flag]);
     }
-    run(l.cmd(&["account", "login", "2"]).env("CLIENT_EXIT", "7"), 7);
-    assert_eq!(&l.argv("2")[1..], ["login"]);
     assert!(l.activity("signins").is_empty());
     assert!(l.activity("browser").is_empty());
 }

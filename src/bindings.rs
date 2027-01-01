@@ -115,6 +115,7 @@ pub fn session(
     (found == id && folder == cwd && meta["source"] == "exec").then(|| sessions::Conversation {
         id: found,
         account: profile.name.clone(),
+        account_label: profile.label().to_owned(),
         original,
         cwd: folder,
         path: path.clone(),

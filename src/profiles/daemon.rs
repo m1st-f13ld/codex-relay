@@ -88,7 +88,7 @@ pub(super) fn stop(app: &App, p: &Profile) -> Result<()> {
     ensure!(
         code == 0,
         "Could not stop the Codex daemon for account {}. Profile kept.",
-        p.name
+        p.label()
     );
 
     // Codex's stop command can leave its independent pid-update-loop running.

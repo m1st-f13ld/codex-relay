@@ -210,7 +210,7 @@ pub(super) fn assign(base: &Path, rows: &mut [Conversation]) {
             if part > previous_part + 1 {
                 route.push("…");
             }
-            route.push(rows[k].account.as_str());
+            route.push(rows[k].account_label.as_str());
             previous_part = part;
         }
         let accounts: Arc<str> = route.join(" → ").into();

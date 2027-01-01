@@ -96,11 +96,16 @@ impl Local {
     // A Codex positional argument is always a prompt or a native subcommand.
     pub fn validate_pin(&mut self, app: &App) -> Result<()> {
         if !self.pin.is_empty() {
-            let p = app.resolve(&self.pin)?;
+            // Workspace clients pass the durable receipt returned by bind.
+            let p = if self.bound {
+                app.by_key(&self.pin)?
+            } else {
+                app.resolve(&self.pin, false)?
+            };
             if !p.exists() {
                 invalid!(
                     "Account {} not found. Run codex-relay account list.",
-                    p.name
+                    p.label()
                 )
             }
             self.pin = p.name;

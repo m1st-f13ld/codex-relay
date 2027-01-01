@@ -5,23 +5,23 @@ use crate::{
     App,
     activity::{self, Availability},
     probe::{self, Row, State, Window},
+    profiles::{Profile, archive},
     runtime::{self, now},
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use chrono::{DateTime, Local};
 use std::{
     collections::HashSet,
     io::{self, IsTerminal, Write},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    thread,
+    sync::{Arc, atomic::AtomicBool, mpsc},
     time::{Duration, Instant},
 };
 use unicode_width::UnicodeWidthStr;
 
+mod controls;
 mod panel;
+mod sheets;
+mod stats;
 mod subscriptions;
 use panel::{DIM, GREEN, Palette, RED, SILVER, TEXT, YELLOW};
 use subscriptions::{Subscriptions, Term};
@@ -172,9 +172,16 @@ struct Cursor {
     detail: bool,
     days: bool,
     bars: bool,
+    marked: HashSet<String>,
+    flash: String,
+    scroll: usize,
 }
 impl Cursor {
     fn handle(&mut self, key: Key, n: usize) {
+        if n == 0 {
+            return;
+        }
+        self.scroll = 0;
         match key {
             Key::Tab | Key::Right | Key::Left => {
                 self.accounts = !self.accounts;
@@ -198,7 +205,27 @@ impl Cursor {
     }
 }
 
+fn added(p: &Profile) -> String {
+    p.dir
+        .symlink_metadata()
+        .and_then(|m| m.created())
+        .ok()
+        .map(|v| DateTime::<Local>::from(v).format("%d %b %Y").to_string())
+        .unwrap_or_else(|| "—".into())
+}
+
+fn timestamp(ts: Option<i64>) -> String {
+    ts.and_then(|v| DateTime::from_timestamp(v, 0))
+        .map(|v| v.with_timezone(&Local).format("%d %b %Y %H:%M").to_string())
+        .unwrap_or_else(|| "—".into())
+}
+
 struct Account {
+    profile: Profile,
+    reason: archive::Reason,
+    added: String,
+    last_success: String,
+    remembered: bool,
     id: String,
     status: &'static str,
     tint: u32,
@@ -212,13 +239,14 @@ struct Account {
 }
 impl Account {
     fn new(row: &Row, live: &Availability, ts: f64, retrying: bool) -> Self {
-        let name = row.name();
-        let busy = live.busy.get(name);
+        let key = row.name();
+        let name = row.profile.label();
+        let busy = live.busy.get(key);
         let (status, tint) = if busy.is_some() {
             ("BUSY", YELLOW)
-        } else if live.ready.iter().any(|r| r == name) {
+        } else if live.ready.iter().any(|r| r == key) {
             ("READY", GREEN)
-        } else if live.reserved.contains(name) {
+        } else if live.reserved.contains(key) {
             ("RESERVED", SILVER)
         } else {
             match row.status {
@@ -227,6 +255,7 @@ impl Account {
                 State::WeekLimit => ("WEEK LIMIT", RED),
                 State::Limit => ("LIMIT", RED),
                 State::Login => ("SIGN IN", RED),
+                State::Deactivated => ("DEACTIVATED", RED),
                 State::Api => ("API KEY", DIM),
                 _ if retrying && row.status.retry() => ("RETRYING", SILVER),
                 State::Network => ("NETWORK", YELLOW),
@@ -235,9 +264,15 @@ impl Account {
             }
         };
         let note = match row.status {
-            State::Login => format!("Sign in with codex-relay account login {name}"),
+            State::Deactivated => "Codex reported account_deactivated.".into(),
+            State::Login => {
+                format!("L to sign in · codex-relay account login {name}")
+            }
             State::Api => "API key profile. Subscription limits do not apply.".into(),
             State::Checking => "Checking limits…".into(),
+            State::Network if retrying => {
+                "Network unavailable. Checking limits again automatically.".into()
+            }
             _ if retrying && row.status.retry() => "Checking limits again automatically.".into(),
             State::Network => "Connection interrupted. Press r to retry.".into(),
             State::Timeout => "The limit check timed out. Press r to retry.".into(),
@@ -250,7 +285,12 @@ impl Account {
         };
         let field = |s: &str| if s.is_empty() { "-".into() } else { clean(s) };
         Self {
-            id: format!("{}{name}", if live.current == name { "*" } else { "" }),
+            profile: row.profile.clone(),
+            reason: archive::Reason::from_status(row.status, row.issue),
+            added: added(&row.profile),
+            last_success: timestamp(row.last_success),
+            remembered: row.remembered,
+            id: format!("{}{name}", if live.current == key { "*" } else { "" }),
             status,
             tint,
             project: busy.map(|s| clean(s)).unwrap_or_default(),
@@ -266,7 +306,7 @@ impl Account {
         let mut lines = vec![];
         let indent = width.saturating_sub(8).clamp(1, 11);
         let mut field = |label: &str, value: &str| {
-            let mut value = value;
+            let mut value = if value == "-" { "—" } else { value };
             let mut prefix = format!("{:<indent$}", clip(label, indent - 1));
             while !value.is_empty() {
                 let mut end = 0;
@@ -280,6 +320,13 @@ impl Account {
                 if end == 0 {
                     break;
                 }
+                if end < value.len()
+                    && label == "Note"
+                    && let Some(break_at) = value[..end].rfind(' ')
+                    && break_at > 0
+                {
+                    end = break_at + 1;
+                }
                 let (part, rest) = value.split_at(end);
                 let tint = if label == "Status" { self.tint } else { TEXT };
                 lines.push(ink.paint(&prefix, DIM, false) + &ink.paint(part, tint, false));
@@ -288,14 +335,22 @@ impl Account {
             }
         };
         field("Status", self.status);
+        if self.reason != archive::Reason::Manual {
+            field("Reason", &format!("{}.", self.reason.label()));
+        }
         if !accounts {
             field("Project", &self.project);
         }
         field("Plan", &self.plan);
         field("Email", &self.email);
+        if self.remembered {
+            field("Source", "Last known · saved on this Mac");
+        }
+        field("Added", &self.added);
+        field("Last OK", &self.last_success);
         if let Some(paid) = &self.paid {
             field("Paid until", &format!("{}  ({})", paid.date, paid.left));
-        } else if accounts {
+        } else {
             field("Paid until", "—");
         }
         for (label, period) in [("5h left", &self.short), ("Week left", &self.week)] {
@@ -316,6 +371,7 @@ struct View {
     rows: Vec<Account>,
     summary: String,
     counts: Vec<(String, u32)>,
+    stats: stats::Stats,
     notice: String,
     previous: Option<String>,
     pending: bool,
@@ -342,7 +398,7 @@ impl View {
         let errors: Vec<_> = rows
             .iter()
             .filter(|r| r.status.retry())
-            .map(Row::name)
+            .map(|row| row.profile.label())
             .collect();
         let pending = rows.iter().filter(|r| r.status == State::Checking).count();
         let checking = pending > 0 || (refresh.pending() && !errors.is_empty());
@@ -352,8 +408,10 @@ impl View {
                 rows.len() - pending - errors.len(),
                 rows.len()
             )
-        } else if let Some(name) = live.ready.first() {
-            format!("Next → {name}")
+        } else if let Some(next) = live.ready.first()
+            && let Some(row) = rows.iter().find(|r| r.name() == next)
+        {
+            format!("Next → {}", row.profile.label())
         } else if checking {
             "Checking accounts…".into()
         } else {
@@ -369,6 +427,8 @@ impl View {
             ("LIMIT", "limited", RED),
             ("RESERVED", "reserved", SILVER),
             ("RETRYING", "retrying", SILVER),
+            ("SIGN IN", "sign in", RED),
+            ("DEACTIVATED", "deactivated", RED),
         ] {
             let n = accounts.iter().filter(|r| r.status.ends_with(tag)).count();
             if n != 0 {
@@ -378,7 +438,14 @@ impl View {
         let notice = if errors.is_empty() || pending > 0 {
             String::new()
         } else if refresh.pending() {
-            refresh.message()
+            let mut message = refresh.message();
+            for (kind, label) in [(State::Network, "network"), (State::Timeout, "timeout")] {
+                let n = rows.iter().filter(|r| r.status == kind).count();
+                if n > 0 {
+                    message.push_str(&format!("  ·  {n} {label}"));
+                }
+            }
+            message
         } else {
             format!(
                 "Limits not confirmed  ·  r to retry  ·  {}",
@@ -389,6 +456,7 @@ impl View {
             rows: accounts,
             summary,
             counts,
+            stats: stats::Stats::calculate(rows, live, ts),
             notice,
             previous,
             pending: checking,
@@ -412,173 +480,116 @@ fn live(app: &App, rows: &[Row], external: &activity::Busy) -> Availability {
     )
 }
 
-// A background thread owns all slow work (including lsof). Only the main
-// thread reads keys and paints the screen, even if a probe is stuck.
-fn browse(app: &App) -> Result<()> {
-    let cancel = AtomicBool::new(false);
-    let (tx, rx) = mpsc::channel();
-    let (request, refresh) = mpsc::sync_channel(1);
-    let mut screen = Screen::new()?;
-    thread::scope(|scope| -> Result<()> {
-        let stop = &cancel;
-        let worker = scope.spawn(move || -> Result<()> {
-            let mut reload = true;
-            let mut rows = vec![];
-            let mut inventory = None;
-            let mut checks = Refresh::default();
-            let mut checked = Instant::now();
-            let mut external = activity::Busy::new();
-            let mut expires = checked;
-            let mut subscriptions = Subscriptions::default();
-            let ink = Palette::detect();
-            while !probe::cancelled(stop) {
-                let catalog = app.catalog()?;
-                ensure!(!catalog.is_empty(), "No profiles found.");
-                let stamp = probe::Inventory::get(app, &catalog);
-                reload |= inventory.as_ref() != Some(&stamp);
-                if reload || expires <= Instant::now() {
-                    subscriptions = Subscriptions::read();
-                    external = activity::outside(app, &catalog, false)?;
-                    expires = Instant::now() + Duration::from_secs(5);
-                }
-                let send = |data: &[Row], checks: &Refresh, when: Instant| {
-                    let mut view = View::new(data, &live(app, data, &external), now(), ink, checks);
-                    let today = Local::now().date_naive();
-                    for (row, account) in data.iter().zip(&mut view.rows) {
-                        account.paid = subscriptions.lookup(&row.email, today);
-                    }
-                    let _ = tx.send((view, when));
-                };
-                if reload || checks.next.is_some_and(|at| at <= Instant::now()) {
-                    let (pass, indices): (_, Vec<_>) = if reload {
-                        checks = Refresh {
-                            previous: probe::hints(app, &catalog, &stamp),
-                            ..Refresh::default()
-                        };
-                        rows = catalog
-                            .iter()
-                            .cloned()
-                            .map(|p| Row::new(p, State::Checking))
-                            .collect();
-                        (probe::Pass::List, (0..rows.len()).collect())
-                    } else {
-                        checks.next = None;
-                        let failed = rows
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, r)| r.status.retry().then_some(i))
-                            .collect();
-                        (probe::Pass::Retry, failed)
-                    };
-                    checks.running = true;
-                    send(&rows, &checks, checked);
-                    probe::refresh(&app.binary, &mut rows, &indices, pass, stop, |chunk| {
-                        send(chunk, &checks, checked)
-                    });
-                    if probe::cancelled(stop) {
-                        break;
-                    }
-                    checks.finish(&rows);
-                    // Keep completed checks even if the user quits during backoff.
-                    // A late retry must not renew the age of earlier results.
-                    if reload {
-                        checked = Instant::now();
-                    }
-                    let _ = probe::cache(app, &stamp, &rows, checked);
-                    inventory = Some(stamp);
-                }
-                if probe::cancelled(stop) {
-                    break;
-                }
-                send(&rows, &checks, checked);
-                let delay = checks.next.map_or(Duration::from_secs(1), |at| {
-                    at.saturating_duration_since(Instant::now())
-                        .min(Duration::from_secs(1))
-                });
-                reload = match refresh.recv_timeout(delay) {
-                    Ok(false) => {
-                        if checks.remaining > 0 {
-                            checks.stalled = 0;
-                            checks.remaining = 0;
-                            checks.next = Some(Instant::now());
-                        }
-                        false
-                    }
-                    Ok(true) => true,
-                    Err(mpsc::RecvTimeoutError::Timeout) => false,
-                    Err(_) => break,
-                };
-            }
-            Ok(())
-        });
-        let handle = (|| -> Result<()> {
-            let mut cursor = Cursor::default();
-            let mut view: Option<(View, Instant)> = None;
-            let mut wave = panel::Wave::default();
-            let mut last_size = None;
-            let mut dirty = true;
-            let color = super::color();
-            loop {
-                runtime::check()?;
-                while let Ok((new, checked)) = rx.try_recv() {
-                    if let Some((old, _)) = &view {
-                        let selected = old.rows[cursor.index].id.trim_start_matches('*');
-                        cursor.index = new
-                            .rows
-                            .iter()
-                            .position(|r| r.id.trim_start_matches('*') == selected)
-                            .unwrap_or(0);
-                    }
-                    dirty = true;
-                    wave.update(&new);
-                    view = Some((new, checked));
-                }
-                if worker.is_finished() {
-                    break;
-                }
-                let (w, h) = super::size();
-                let w = w.saturating_sub(1);
-                let animate = !cursor.detail && wave.active();
-                if dirty || animate || last_size != Some((w, h)) {
-                    let lines = view.as_ref().map_or_else(
-                        || vec![clip("Checking accounts…", w)],
-                        |(v, checked)| v.frame(w, h, &cursor, checked.elapsed().as_secs(), &wave),
-                    );
-                    last_size = Some((w, h));
-                    screen.update(&lines, if color { last_size } else { None })?;
-                    dirty = false;
-                }
-                let Some(key) = super::read_key(if animate { 33 } else { 80 })? else {
-                    continue;
-                };
-                dirty = true;
-                match key {
-                    Key::Char('q' | 'Q') | Key::Cancel => break,
-                    Key::Esc if !cursor.detail => break,
-                    Key::Char(c @ ('r' | 'R')) => {
-                        // A queued retry must not restart a successful scan.
-                        let all = c == 'R' || view.as_ref().is_none_or(|(v, _)| !v.unresolved);
-                        let _ = request.try_send(all);
-                    }
-                    _ => {
-                        if let Some((v, _)) = &view {
-                            cursor.handle(key, v.rows.len());
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })();
-        cancel.store(true, Ordering::Relaxed);
-        drop(request);
-        drop(screen);
-        let result = worker.join().expect("account browser worker panicked");
-        handle.and(result)
-    })
+struct Snapshot {
+    view: View,
+    checked: Instant,
+    stamp: Arc<probe::Inventory>,
 }
+
+// Only the screen thread reads keys. A mutating action joins this worker
+// before starting its own operation, even during a stalled network probe.
+fn watch(
+    app: &App,
+    tx: mpsc::Sender<Snapshot>,
+    refresh: mpsc::Receiver<bool>,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let mut reload = true;
+    let mut rows = vec![];
+    let mut inventory = None;
+    let mut checks = Refresh::default();
+    let mut checked = Instant::now();
+    let mut external = activity::Busy::new();
+    let mut expires = checked;
+    let mut subscriptions = Subscriptions::default();
+    let ink = Palette::detect();
+    while !probe::cancelled(stop) {
+        let catalog = app.catalog()?;
+        let stamp = Arc::new(probe::Inventory::get(app, &catalog));
+        reload |= inventory.as_ref() != Some(&stamp);
+        if reload || expires <= Instant::now() {
+            subscriptions = Subscriptions::read();
+            external = activity::outside(app, &catalog, false)?;
+            expires = Instant::now() + Duration::from_secs(5);
+        }
+        let send = |data: &[Row], checks: &Refresh, when: Instant| {
+            let mut view = View::new(data, &live(app, data, &external), now(), ink, checks);
+            let today = Local::now().date_naive();
+            for (row, account) in data.iter().zip(&mut view.rows) {
+                account.paid = subscriptions.lookup(&row.email, today);
+            }
+            let _ = tx.send(Snapshot {
+                view,
+                checked: when,
+                stamp: Arc::clone(&stamp),
+            });
+        };
+        if reload || checks.next.is_some_and(|at| at <= Instant::now()) {
+            let (pass, indices): (_, Vec<_>) = if reload {
+                checks = Refresh {
+                    previous: probe::hints(app, &catalog, &stamp),
+                    ..Refresh::default()
+                };
+                rows = catalog
+                    .iter()
+                    .cloned()
+                    .map(|p| Row::new(p, State::Checking))
+                    .collect();
+                (probe::Pass::List, (0..rows.len()).collect())
+            } else {
+                checks.next = None;
+                let failed = rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, r)| r.status.retry().then_some(i))
+                    .collect();
+                (probe::Pass::Retry, failed)
+            };
+            checks.running = true;
+            send(&rows, &checks, checked);
+            probe::refresh(&app.binary, &mut rows, &indices, pass, stop, |chunk| {
+                send(chunk, &checks, checked)
+            });
+            if probe::cancelled(stop) {
+                break;
+            }
+            checks.finish(&rows);
+            // Keep completed checks even if the user quits during backoff.
+            // A late retry must not renew the age of earlier results.
+            if reload {
+                checked = Instant::now();
+            }
+            let _ = probe::cache(app, &stamp, &rows, checked);
+            inventory = Some(Arc::clone(&stamp));
+        }
+        if probe::cancelled(stop) {
+            break;
+        }
+        send(&rows, &checks, checked);
+        let delay = checks.next.map_or(Duration::from_secs(1), |at| {
+            at.saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(1))
+        });
+        reload = match refresh.recv_timeout(delay) {
+            Ok(false) => {
+                if checks.remaining > 0 {
+                    checks.stalled = 0;
+                    checks.remaining = 0;
+                    checks.next = Some(Instant::now());
+                }
+                false
+            }
+            Ok(true) => true,
+            Err(mpsc::RecvTimeoutError::Timeout) => false,
+            Err(_) => break,
+        };
+    }
+    Ok(())
+}
+
 pub fn show(app: &App) -> Result<i32> {
     if super::interactive() {
-        browse(app)?;
+        controls::browse(app)?;
     } else {
         let catalog = app.catalog()?;
         let rows = probe::collect(
@@ -754,6 +765,7 @@ mod tests {
                     dates: mode == 3,
                     bars: mode == 4,
                     days: mode == 5,
+                    ..Default::default()
                 };
                 for h in [1, 4, 7, 12, 24] {
                     let lines = view.frame(w, h, &c, 2, &panel::Wave::default());

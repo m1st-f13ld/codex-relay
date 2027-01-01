@@ -208,6 +208,8 @@ pub enum Key {
     Esc,
     Back,
     Cancel,
+    PasteStart,
+    PasteEnd,
     Other,
 }
 fn byte(ms: u64) -> Result<Option<u8>> {
@@ -253,6 +255,8 @@ pub fn read_key(ms: u64) -> Result<Option<Key>> {
                 b"5~" => Key::PageUp,
                 b"6~" => Key::PageDown,
                 b"Z" => Key::Tab,
+                b"200~" => Key::PasteStart,
+                b"201~" => Key::PasteEnd,
                 _ => Key::Other,
             }
         }

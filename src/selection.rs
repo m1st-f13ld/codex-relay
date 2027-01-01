@@ -4,7 +4,7 @@ use crate::{
     App,
     activity::{self, Busy, Entry, Lease, Preference},
     probe::{self, Inventory, Row, State},
-    profiles::{Profile, natural},
+    profiles::{Profile, label_for, natural},
     runtime::{self, now},
     ui::{
         self, Key,
@@ -265,7 +265,7 @@ pub fn choose(
         let catalog = app.catalog()?;
         let inventory = Inventory::get(app, &catalog);
         if !req.pin.is_empty() && !catalog.iter().any(|p| p.name == req.pin) {
-            invalid!("Account {} no longer exists.", req.pin)
+            invalid!("The selected account no longer exists. Run codex-relay account list.")
         }
         let ts = now();
         let excluded: HashSet<_> = req
@@ -333,7 +333,8 @@ pub fn choose(
                 }
                 ensure!(
                     chosen.profile.exists(),
-                    "Profile {name} is no longer available."
+                    "Profile {} is no longer available.",
+                    chosen.profile.label()
                 );
                 lease.publish(
                     json!({"account":name,"profile_dir":chosen.profile.dir,"cwd":req.cwd,
@@ -412,14 +413,14 @@ pub fn choose(
                 .map_or(30, |(at, _)| ((at - ts).ceil() as u64).max(1));
             break Wait {
                 delay: Duration::from_secs(delay.min(activity::poll_secs())),
-                next_reset: reservation.cloned(),
+                next_reset: reservation.map(|(at, key)| (*at, label_for(&catalog, key).to_owned())),
                 low_balance,
                 local: fingerprint(&entries),
                 external,
             };
         };
         if !approved {
-            if !consent(hud, req.pin, state.low_balance)? {
+            if !consent(hud, label_for(&catalog, req.pin), state.low_balance)? {
                 return Ok(None);
             }
             approved = true;

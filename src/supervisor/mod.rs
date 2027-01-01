@@ -10,7 +10,7 @@ use crate::{
     activity::Lease,
     args::{Client, Local},
     folders, history, power, probe,
-    profiles::Profile,
+    profiles::{Profile, label_for},
     runtime::{self, now},
     selection::{self, Request},
     sessions::{self, Conversation},
@@ -66,7 +66,7 @@ impl Launch<'_> {
     ) -> Result<ClientExit> {
         self.profile.link_config(self.app)?;
         let source = self.source.map(|r| r.id.as_str());
-        hud.finish_preparation(&self.profile.name)?;
+        hud.finish_preparation(self.profile.label())?;
         let mut watch = Watch::begin(
             self.profile,
             self.cwd,
@@ -99,7 +99,7 @@ impl Launch<'_> {
             // Keep the lease, power protection, argv and the exact same
             // continuation snapshot. This is not a second account switch.
             hud.reconnect(seconds)?;
-            hud.finish_preparation(&self.profile.name)?;
+            hud.finish_preparation(self.profile.label())?;
             watch.check_retry()?;
         };
         let missing_request = !watch.saw_user && !watch.switched;
@@ -165,7 +165,7 @@ impl Launch<'_> {
                             &events,
                             (!finished).then_some(child.id()),
                             hud,
-                            &self.profile.name,
+                            self.profile.label(),
                         );
                         match step {
                             Step::Live => naming.apply(self, watch, finished),
@@ -174,7 +174,7 @@ impl Launch<'_> {
                         }
                     }
                     Err(_) => {
-                        drain.clear_notice(hud, &self.profile.name);
+                        drain.clear_notice(hud, self.profile.label());
                         watching = false;
                         eprintln!(
                             "Relay monitoring stopped. Waiting for the current client to exit."
@@ -200,7 +200,7 @@ impl Launch<'_> {
         }
         let code = runtime::code(child.wait()?);
         let connection_error = diagnostics.finish();
-        drain.clear_notice(hud, &self.profile.name);
+        drain.clear_notice(hud, self.profile.label());
         drop(saved);
         if (interrupted || hit && code != 0) && hud.enabled {
             ui::err(ui::RESET);
@@ -351,7 +351,10 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         let native = !started && source.is_some() && preferred == name;
         let plan = || naming::Plan::choose(app, cli, source.as_ref(), native);
         let (argv, naming) = if source.is_some() && !native {
-            hud.switching(from, name);
+            // A previous profile may have shifted while the client was open.
+            let catalog = app.catalog()?;
+            let destination = label_for(&catalog, name);
+            hud.switching(label_for(&catalog, from), destination);
             let (prompt, naming) = hud.during(|| {
                 let snapshot = match draft.filter(history::Snapshot::unchanged) {
                     Some(snapshot) => snapshot,
@@ -362,7 +365,8 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
                 Ok((prompt, naming))
             })?;
             if !io::stderr().is_terminal() {
-                eprintln!("New chat from local history  ·  account {preferred} → {name}");
+                let owner = label_for(&catalog, preferred);
+                eprintln!("New chat from local history  ·  account {owner} → {destination}");
             }
             let mut flags = cli.transfer_flags(
                 &cwd,
@@ -497,7 +501,10 @@ pub fn launch(app: &App, local: Local, cli: &Client) -> Result<i32> {
         let reset = chosen.primary.and_then(|w| w.reset()).unwrap_or(0.);
         exhausted.insert(name.to_owned(), reset.max(now() + 120.));
         if !io::stderr().is_terminal() {
-            eprintln!("Usage limit on account {name}. Conversation saved.");
+            eprintln!(
+                "Usage limit on account {}. Conversation saved.",
+                label_for(&app.catalog()?, name)
+            );
         }
         hud.after_limit(runtime::env_secs("CODEX_RELAY_GRACE_SEC", 2.));
     }

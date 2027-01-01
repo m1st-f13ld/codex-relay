@@ -80,7 +80,7 @@ impl Picker<'_> {
                         .iter()
                         .any(|s| s.to_lowercase().contains(&q))
                     || r.id.contains(&q)
-                    || r.account.to_lowercase().contains(&q)
+                    || r.account_label.to_lowercase().contains(&q)
                     || self
                         .folder(&r.cwd)
                         .and_then(Path::file_name)
@@ -136,7 +136,7 @@ impl Picker<'_> {
             && let Some(row) = selected
         {
             let day = clock(row).format("%Y-%m-%d %H:%M").to_string();
-            let mut meta = format!("Acc {}  ·  {day}  ·  {}", row.account, &row.id[..13]);
+            let mut meta = format!("Acc {}  ·  {day}  ·  {}", row.account_label, &row.id[..13]);
             meta += &format!("  ·  Chat {} of {}", row.chain.part, row.chain.last);
             if self.folder(&row.cwd).is_some() {
                 meta += &format!("  ·  {}", clean(&row.cwd.to_string_lossy()));
@@ -190,7 +190,7 @@ impl Picker<'_> {
             } else {
                 "%d/%m"
             });
-            let acc = clip(&row.account, 3);
+            let acc = clip(&row.account_label, 3);
             let mut line = if i == self.index {
                 "> ".to_owned()
             } else {

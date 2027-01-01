@@ -1,4 +1,5 @@
 //! Shared on-disk protocol for concurrent launchers. Keep existing windows visible on upgrade.
+pub mod handoffs;
 mod ranking;
 pub use ranking::{LOW_SHORT, Preference};
 

@@ -9,6 +9,8 @@
 .codex*/
 .zshrc*
 .relay-*/
+.relay-card.json
+.relay-archive.json
 config.json
 paid-until.json
 config.toml

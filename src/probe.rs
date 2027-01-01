@@ -2,7 +2,7 @@
 use crate::{
     App,
     app_server::AppServer,
-    profiles::Profile,
+    profiles::{Profile, card},
     runtime::{self, now},
 };
 use anyhow::Result;
@@ -43,6 +43,7 @@ pub enum State {
     Limit,
     #[serde(rename = "NOT LOGGED IN")]
     Login,
+    Deactivated,
     #[serde(rename = "API KEY")]
     Api,
     #[default]
@@ -79,10 +80,73 @@ impl State {
         .any(|pattern| msg.contains(pattern))
         {
             Self::Network
-        } else if msg.contains("auth") || msg.contains("login") {
+        } else if error["code"] == 401
+            || error["data"]["status"] == 401
+            || error["data"]["statusCode"] == 401
+            || msg.trim() == "401"
+            || msg.contains("unauthorized")
+            || msg.contains("login required")
+            || msg.contains("not authenticated")
+            || msg.contains("authentication required")
+            || msg.contains("not logged in")
+            || msg.contains("sign in again")
+        {
             Self::Login
         } else {
             Self::Error
+        }
+    }
+}
+
+/// Only these allowlisted reasons reach the details pane. A numeric RPC error
+/// or a generic 401 alone never means an account has been deactivated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SignInIssue {
+    Expired,
+    Reused,
+    Revoked,
+    Deactivated,
+}
+
+impl SignInIssue {
+    fn parse(error: &Value) -> Option<Self> {
+        let msg = error["message"]
+            .as_str()
+            .or_else(|| error.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let code = |name: &str| {
+            [
+                &error["code"],
+                &error["error_code"],
+                &error["error"]["code"],
+                &error["data"]["code"],
+                &error["data"]["error"]["code"],
+                &error["data"]["error_code"],
+            ]
+            .iter()
+            .any(|value| value.as_str().is_some_and(|s| s.eq_ignore_ascii_case(name)))
+                || msg
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|part| part == name)
+        };
+        if code("account_deactivated") {
+            Some(Self::Deactivated)
+        } else if code("token_revoked")
+            || code("refresh_token_revoked")
+            || msg.contains("refresh token was revoked")
+            || msg.contains("refresh token has been revoked")
+        {
+            Some(Self::Revoked)
+        } else if code("refresh_token_reused")
+            || msg.contains("refresh token was already used")
+            || msg.contains("refresh token has already been used")
+        {
+            Some(Self::Reused)
+        } else if code("refresh_token_expired") || msg.contains("refresh token has expired") {
+            Some(Self::Expired)
+        } else {
+            None
         }
     }
 }
@@ -118,6 +182,12 @@ pub struct Row {
     pub email: String,
     #[serde(skip)]
     pub plan: String,
+    #[serde(skip)]
+    pub issue: Option<SignInIssue>,
+    #[serde(skip)]
+    pub remembered: bool,
+    #[serde(skip)]
+    pub last_success: Option<i64>,
 }
 impl Row {
     pub fn new(profile: Profile, status: State) -> Self {
@@ -128,6 +198,9 @@ impl Row {
             secondary: None,
             email: String::new(),
             plan: "-".into(),
+            issue: None,
+            remembered: false,
+            last_success: None,
         }
     }
     pub fn name(&self) -> &str {
@@ -171,9 +244,6 @@ fn rpc(
     quick: bool,
     cancel: &AtomicBool,
 ) -> Result<(Value, Value)> {
-    let _home = (!profile.is_default)
-        .then(|| profile.lock_home(false))
-        .transpose()?;
     let mut cmd = Command::new(binary);
     profile.configure(&mut cmd);
     let timeout = Duration::from_secs(if quick { 5 } else { 12 });
@@ -188,7 +258,26 @@ fn rpc(
     let mut acc = Value::Null;
     let mut limits = Value::Null;
     while acc.is_null() || limits.is_null() {
-        let msg = server.recv()?;
+        let msg = match server.recv() {
+            Ok(msg) => msg,
+            // An explicit revocation can arrive several seconds before the
+            // other RPC times out. Preserve a conclusive reply in either order.
+            Err(_)
+                if !cancelled(cancel)
+                    && [&acc, &limits]
+                        .iter()
+                        .any(|reply| SignInIssue::parse(&reply["error"]).is_some()) =>
+            {
+                break;
+            }
+            Err(err) => return Err(err),
+        };
+        if matches!(msg["id"].as_i64(), Some(2 | 3)) && SignInIssue::parse(&msg["error"]).is_some()
+        {
+            // Allow a paired reply already in flight to supply the identity
+            // or a more specific reason, without waiting a full probe timeout.
+            server.set_timeout(Duration::from_millis(250));
+        }
         match msg["id"].as_i64() {
             Some(2) => acc = msg,
             Some(3) => limits = msg,
@@ -202,6 +291,30 @@ fn decode(profile: Profile, account: &Value, limits: &Value) -> Row {
     let acc = &account["result"]["account"];
     let result = &limits["result"];
     let err = &limits["error"];
+    if account["error"].is_null() && acc.is_object() {
+        row.email = acc["email"].as_str().unwrap_or("").into();
+        row.plan = acc["planType"].as_str().unwrap_or("-").into();
+        if acc["type"] == "apiKey" {
+            row.plan = "api".into();
+            row.status = State::Api;
+            return row;
+        }
+    }
+    row.issue = [
+        SignInIssue::parse(&account["error"]),
+        SignInIssue::parse(err),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    if let Some(issue) = row.issue {
+        row.status = if issue == SignInIssue::Deactivated {
+            State::Deactivated
+        } else {
+            State::Login
+        };
+        return row;
+    }
     if !account["error"].is_null() {
         row.status = State::rpc_error(&account["error"]);
         return row;
@@ -214,13 +327,6 @@ fn decode(profile: Profile, account: &Value, limits: &Value) -> Row {
         if !err.is_null() {
             row.status = State::rpc_error(err);
         }
-        return row;
-    }
-    row.email = acc["email"].as_str().unwrap_or("").into();
-    row.plan = acc["planType"].as_str().unwrap_or("-").into();
-    if acc["type"] == "apiKey" {
-        row.plan = "api".into();
-        row.status = State::Api;
         return row;
     }
     if !err.is_null() {
@@ -272,7 +378,15 @@ pub fn inspect(binary: &Path, profile: &Profile, quick: bool, cancel: &AtomicBoo
     if cancelled(cancel) || (!profile.is_default && !profile.exists()) {
         return Row::new(profile.clone(), State::Unknown);
     }
-    match rpc(binary, profile, quick, cancel) {
+    let home = if profile.is_default && !profile.exists() {
+        None
+    } else {
+        match profile.lock_home(false) {
+            Ok(guard) => Some(guard),
+            Err(_) => return Row::new(profile.clone(), State::Error),
+        }
+    };
+    let mut row = match rpc(binary, profile, quick, cancel) {
         Ok((a, l)) => decode(profile.clone(), &a, &l),
         Err(e) => Row::new(
             profile.clone(),
@@ -282,7 +396,18 @@ pub fn inspect(binary: &Path, profile: &Profile, quick: bool, cancel: &AtomicBoo
                 State::Error
             },
         ),
+    };
+    if let Some(guard) = home
+        && !cancelled(cancel)
+    {
+        // A different program may have replaced the directory without
+        // taking Relay's lock while the RPC was in flight.
+        if !profile.same_home(&guard) {
+            return Row::new(profile.clone(), State::Unknown);
+        }
+        card::remember(&mut row);
     }
+    row
 }
 
 type Signature = (String, std::path::PathBuf, Option<u64>, Option<u64>);
@@ -485,6 +610,7 @@ pub fn collect(
 pub fn sample(name: &str, used: f64, week: f64) -> Row {
     let p = Profile {
         name: name.into(),
+        number: None,
         dir: format!("/fake/{name}").into(),
         is_default: name == "1",
     };
@@ -497,6 +623,80 @@ pub fn sample(name: &str, used: f64, week: f64) -> Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_session_codes_and_messages_are_conclusive_in_either_rpc() {
+        let profile = sample("1", 0., 0.).profile;
+        let offline = json!({"error":{"message":"authentication failed: connection reset"}});
+        for (error, issue) in [
+            (
+                json!({"code":"account_deactivated"}),
+                SignInIssue::Deactivated,
+            ),
+            (
+                json!({"data":{"error_code":"account_deactivated"}}),
+                SignInIssue::Deactivated,
+            ),
+            (
+                json!({"message":"HTTP 401 {\"error\":{\"code\":\"token_revoked\"}}"}),
+                SignInIssue::Revoked,
+            ),
+            (
+                json!({"data":{"error":{"code":"refresh_token_revoked"}}}),
+                SignInIssue::Revoked,
+            ),
+            (
+                json!({"message":"Your refresh token has already been used."}),
+                SignInIssue::Reused,
+            ),
+            (
+                json!({"data":{"code":"refresh_token_expired"}}),
+                SignInIssue::Expired,
+            ),
+        ] {
+            let bad = json!({"error":error});
+            for (account, limits) in [(&offline, &bad), (&bad, &offline)] {
+                let row = decode(profile.clone(), account, limits);
+                assert_eq!(row.issue, Some(issue));
+                assert_eq!(
+                    row.status,
+                    if issue == SignInIssue::Deactivated {
+                        State::Deactivated
+                    } else {
+                        State::Login
+                    }
+                );
+                assert!(!row.status.retry() && !row.verified());
+            }
+        }
+        for (err, expected) in [
+            (json!({"code":-32603}), State::Error),
+            (json!({"code":401}), State::Login),
+            (json!({"message":"401 Unauthorized"}), State::Login),
+            (json!({"message":"403 Forbidden"}), State::Error),
+            (
+                json!({"message":"account_deactivated_unknown"}),
+                State::Error,
+            ),
+            (json!({"message":"auth timeout"}), State::Timeout),
+            (
+                json!({"message":"authentication failed: workspace routing discovery failed"}),
+                State::Network,
+            ),
+        ] {
+            let row = decode(profile.clone(), &json!({"error":err}), &Value::Null);
+            assert_eq!(row.status, expected);
+            assert_eq!(row.issue, None);
+        }
+        let revoked = json!({"error":{"message":"token_revoked"}});
+        let deactivated = json!({"error":{"data":{"code":"account_deactivated"}}});
+        assert_eq!(
+            decode(profile.clone(), &revoked, &deactivated).status,
+            State::Deactivated
+        );
+        let api = json!({"result":{"account":{"type":"apiKey"}}});
+        assert_eq!(decode(profile, &api, &deactivated).status, State::Api);
+    }
 
     #[test]
     fn only_an_automatic_handoff_keeps_reconnecting_after_the_fourth_retry() {

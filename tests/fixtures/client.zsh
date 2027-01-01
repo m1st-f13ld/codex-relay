@@ -52,11 +52,22 @@ if [[ "${1:-} ${2:-}" == 'app-server --stdio' ]]; then
         esac
         exit 0 ;;
       *'"method":"account/login/cancel"'*) exit 0 ;;
-      *'"method":"account/read"'*) print -r -- '{"id":2,"result":{"account":'$account'}}' ;;
+      *'"method":"account/read"'*)
+        case $mode in
+          partial) print -r -- '{"id":2,"error":{"data":{"error":{"code":"refresh_token_revoked"}}}}'; exec /bin/sleep 25 ;;
+          early) print -r -- '{"id":3,"error":{"message":"token_revoked"}}'; exit 0 ;;
+          revoked) print -r -- '{"id":2,"error":{"code":-32603,"message":"Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again."}}' ;;
+          deactivated) print -r -- '{"id":2,"error":{"code":-32603,"message":"Cannot check session","data":{"code":"account_deactivated"}}}' ;;
+          route) print -r -- '{"id":2,"error":{"message":"authentication failed: workspace routing discovery failed"}}' ;;
+          *) print -r -- '{"id":2,"result":{"account":'$account'}}' ;;
+        esac ;;
       *'"method":"account/rateLimits/read"'*)
         case "$mode" in
           missing) print -r -- '{"id":3,"result":{}}' ;;
           error) print -r -- '{"id":3,"error":{"message":"offline"}}' ;;
+          login) print -r -- '{"id":3,"error":{"message":"login required"}}' ;;
+          revoked) print -r -- '{"id":3,"error":{"message":"401 Unauthorized, token_revoked"}}' ;;
+          deactivated|route) print -r -- '{"id":3,"error":{"message":"offline"}}' ;;
           *) print -r -- '{"id":3,"result":{"ordinaryUsageAllowed":'$allowed',"rateLimits":{"primary":{"usedPercent":'$short',"resetsAt":'$reset'},"secondary":{"usedPercent":'$week'}}}}' ;;
         esac
         exit 0 ;;

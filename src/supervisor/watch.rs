@@ -138,6 +138,7 @@ pub struct Watch<'a> {
     pub tracked: Option<Conversation>,
     pub switched: bool,
     pub saw_user: bool,
+    count_handoff: bool,
     pub selection: Selection,
     fresh: bool,
     pub work: operations::Operations,
@@ -237,6 +238,7 @@ impl<'a> Watch<'a> {
             writer: false,
             switched: false,
             saw_user: false,
+            count_handoff: !native && source.is_some_and(|s| s.account != profile.name),
             selection: Selection::default(),
             fresh: false,
             work: operations::Operations::default(),
@@ -359,6 +361,7 @@ impl<'a> Watch<'a> {
             candidate = Some(Conversation {
                 id,
                 account: self.profile.name.clone(),
+                account_label: self.profile.label().to_owned(),
                 original,
                 cwd: dir,
                 path,
@@ -406,6 +409,10 @@ impl<'a> Watch<'a> {
             self.tracked.as_mut().unwrap().parent = events.parent.clone();
         }
         self.saw_user |= events.user;
+        if self.count_handoff && self.continuation().is_some() {
+            self.count_handoff = false;
+            let _ = activity::handoffs::record(self.locks);
+        }
         Ok(events)
     }
 }

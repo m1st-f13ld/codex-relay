@@ -41,7 +41,9 @@ pub fn parent(text: &str) -> Option<String> {
 #[derive(Clone, Debug)]
 pub struct Conversation {
     pub id: String,
+    /// Stable owner for resume and handoff decisions.
     pub account: String,
+    pub account_label: String,
     pub path: PathBuf,
     /// The rollout keeps its original cwd even when Relay opens a moved project.
     pub original: PathBuf,
@@ -329,6 +331,7 @@ pub fn list(
                 cwd,
                 original,
                 account: profile.name.clone(),
+                account_label: profile.label().to_owned(),
                 path,
                 modified: modified(&m),
                 non_interactive: meta["source"] == "exec",

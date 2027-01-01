@@ -431,7 +431,11 @@ impl Drop for Session<'_> {
         }
     }
 }
-fn report(locks: &Path) -> Result<()> {
+fn report(base: &Path, locks: &Path) -> Result<()> {
+    let catalog = crate::App::new(base.to_owned())
+        .and_then(|app| app.catalog())
+        .unwrap_or_default();
+    let label = |id: &str| ui::clean(crate::profiles::label_for(&catalog, id));
     let sessions: Vec<_> = activity::entries(locks, false)
         .into_iter()
         .filter(|e| e.operation.is_empty())
@@ -440,11 +444,11 @@ fn report(locks: &Path) -> Result<()> {
         .into_iter()
         .map(|e| {
             if !e.account.is_empty() {
-                ui::clean(&e.account)
+                label(&e.account)
             } else if e.reserved.is_empty() {
                 "waiting".into()
             } else {
-                format!("waiting→{}", ui::clean(&e.reserved))
+                format!("waiting→{}", label(&e.reserved))
             }
         })
         .collect();
@@ -532,7 +536,7 @@ pub fn manage(base: &Path, args: &[String]) -> Result<i32> {
         invalid!("Usage: codex-relay nosleep [on | off | status]")
     }
     match action {
-        "status" | "st" | "info" => report(&locks)?,
+        "status" | "st" | "info" => report(base, &locks)?,
         "on" | "enable" | "start" => {
             let _guard = runtime::mutex(&locks, ".power.lock")?;
             ensure!(
@@ -570,7 +574,7 @@ pub fn manage(base: &Path, args: &[String]) -> Result<i32> {
             );
             let owned = locks.join(AUTO).exists() || locks.join(MANUAL).exists();
             ensure_watcher(&locks, owned, None)?;
-            report(&locks)?;
+            report(base, &locks)?;
         }
         #[cfg(target_os = "macos")]
         "_watch-lid" => {

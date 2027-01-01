@@ -2,9 +2,9 @@
 use crate::{app_server::AppServer, runtime};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
-use std::{env, process::Command, time::Duration};
+use std::{env, process::Command, sync::atomic::AtomicBool, time::Duration};
 
-fn open_incognito(url: &str) -> Result<()> {
+fn open_incognito(url: &str, cancel: Option<&AtomicBool>) -> Result<()> {
     ensure!(
         (url.starts_with("https://auth.openai.com/") || url.starts_with("https://chatgpt.com/"))
             && url.bytes().all(|b| b.is_ascii_graphic()),
@@ -12,7 +12,7 @@ fn open_incognito(url: &str) -> Result<()> {
     );
     let open = env::var_os("CODEX_RELAY_OPEN_BIN").unwrap_or_else(|| "/usr/bin/open".into());
     // Launch Services only forwards --args to a new instance, even if Chrome is already open.
-    let (rc, _) = runtime::capture(
+    let (rc, _) = runtime::capture_with_cancel(
         Command::new(open).args([
             "-n",
             "-b",
@@ -23,13 +23,20 @@ fn open_incognito(url: &str) -> Result<()> {
             url,
         ]),
         Duration::from_secs(10),
+        cancel,
     )?;
     ensure!(rc == 0, "Could not open Chrome Incognito");
     Ok(())
 }
 
-pub fn incognito(cmd: &mut Command, name: &str) -> Result<()> {
-    let mut server = AppServer::connect(cmd, "codex-relay", Duration::from_secs(20), None)
+pub fn incognito(
+    cmd: &mut Command,
+    action: &str,
+    name: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    let device_auth = format!("codex-relay account {action} {name} --device-auth");
+    let mut server = AppServer::connect(cmd, "codex-relay", Duration::from_secs(20), cancel)
         .context("Could not start Codex for sign-in")?;
     server.send(json!({
         "jsonrpc":"2.0","id":2,"method":"account/login/start","params":{"type":"chatgpt"}
@@ -43,7 +50,7 @@ pub fn incognito(cmd: &mut Command, name: &str) -> Result<()> {
     let result = &start["result"];
     ensure!(
         start["error"].is_null() && result["type"] == "chatgpt",
-        "Codex could not start ChatGPT sign-in. Try codex-relay account add {name} --device-auth."
+        "Codex could not start ChatGPT sign-in. Try {device_auth}."
     );
     let id = result["loginId"]
         .as_str()
@@ -53,12 +60,14 @@ pub fn incognito(cmd: &mut Command, name: &str) -> Result<()> {
         let url = result["authUrl"]
             .as_str()
             .context("Missing Codex sign-in URL")?;
-        open_incognito(url).with_context(|| {
-            format!("Chrome Incognito sign-in unavailable. Try codex-relay account add {name} --device-auth.")
-        })?;
-        eprintln!(
-            "Finish signing in to account {name} in Chrome Incognito. Press Ctrl+C to cancel."
-        );
+        ensure!(!cancel.is_some_and(crate::probe::cancelled), "Cancelled.");
+        open_incognito(url, cancel)
+            .with_context(|| format!("Chrome Incognito sign-in unavailable. Try {device_auth}."))?;
+        if cancel.is_none() {
+            eprintln!(
+                "Finish signing in to account {name} in Chrome Incognito. Press Ctrl+C to cancel."
+            );
+        }
         server.set_timeout(Duration::from_secs(600));
         loop {
             let msg = server.recv().context("Codex sign-in interrupted")?;
@@ -67,7 +76,6 @@ pub fn incognito(cmd: &mut Command, name: &str) -> Result<()> {
                     msg["params"]["success"] == true,
                     "Sign-in failed for account {name}."
                 );
-                eprintln!("Signed in to account {name}.");
                 return Ok(());
             }
         }

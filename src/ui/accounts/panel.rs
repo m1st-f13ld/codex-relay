@@ -79,9 +79,8 @@ impl Wave {
         if view.ink == Palette::Rgb {
             for row in view.rows.iter().filter(|r| r.status == "RETRYING") {
                 active = true;
-                let name = row.id.trim_start_matches('*');
-                if !self.slots.iter().any(|s| s == name) {
-                    self.slots.push(name.into());
+                if !self.slots.contains(&row.profile.name) {
+                    self.slots.push(row.profile.name.clone());
                 }
             }
         }
@@ -97,11 +96,7 @@ impl Wave {
     }
     fn caption(&self, id: &str, s: &str, visible: usize, bold: bool) -> String {
         let age = self.start.unwrap().elapsed().as_secs_f32();
-        let slot = self
-            .slots
-            .iter()
-            .position(|n| n == id.trim_start_matches('*'))
-            .unwrap_or(0);
+        let slot = self.slots.iter().position(|n| n == id).unwrap_or(0);
         let phase = (age - slot as f32 * 0.085).rem_euclid(4.);
         let soft = (visible.saturating_sub(1) as f32 / 6.).min(1.);
         let fade = ease(0., 0.18, age);
@@ -239,7 +234,7 @@ impl<'a> Layout<'a> {
                 let mut width = v
                     .rows
                     .iter()
-                    .map(|r| col.value(r, c).width())
+                    .map(|r| col.value(r, c).width() + usize::from(col == Email && r.remembered))
                     .fold(col.label(c, compact).len(), usize::max);
                 match col {
                     Id => width = width.min((space / 4).clamp(3, 18)),
@@ -297,7 +292,11 @@ impl<'a> Layout<'a> {
     fn line(&self, row: Option<&Account>, chosen: bool, wave: &Wave, visible: usize) -> String {
         let mut out = String::new();
         if self.interactive {
-            if !chosen {
+            if row.is_some_and(|a| self.cursor.marked.contains(&a.profile.name)) {
+                out += &self
+                    .ink
+                    .paint(if chosen { ">+" } else { " +" }, YELLOW, true);
+            } else if !chosen {
                 out += "  ";
             } else if self.ink == Palette::Plain {
                 out += "> ";
@@ -313,6 +312,13 @@ impl<'a> Layout<'a> {
                 || col.label(self.cursor, self.compact),
                 |a| col.value(a, self.cursor),
             );
+            let saved;
+            let raw = if col == Email && row.is_some_and(|a| a.remembered) && raw != "-" {
+                saved = format!("~{raw}");
+                &saved
+            } else {
+                raw
+            };
             let value = clip(
                 if self.interactive && raw == "-" {
                     "—"
@@ -332,7 +338,7 @@ impl<'a> Layout<'a> {
                 && a.status == "RETRYING"
                 && wave.active()
             {
-                out += &wave.caption(&a.id, &value, visible, bold);
+                out += &wave.caption(&a.profile.name, &value, visible, bold);
             } else {
                 if matches!(col, Short | Week) && value == "100%" && self.ink == Palette::Rgb {
                     tone = mix(GREEN, WHITE, 0.18);
@@ -408,7 +414,12 @@ impl View {
             format!("{}m", age / 60)
         };
         let checked = format!("Checked {time} ago   ·   ");
-        let mut room = width.saturating_sub(used + n.len() + " profiles".len());
+        let suffix = if self.rows.len() == 1 {
+            " profile"
+        } else {
+            " profiles"
+        };
+        let mut room = width.saturating_sub(used + n.len() + suffix.len());
         if room >= 2 {
             if !self.pending && room >= checked.width() + 3 {
                 room -= checked.width();
@@ -418,7 +429,7 @@ impl View {
                 out += &" ".repeat(room);
             }
             out += &self.ink.paint(&n, WHITE, true);
-            out += &self.ink.paint(" profiles", DIM, false);
+            out += &self.ink.paint(suffix, DIM, false);
         }
         out
     }
@@ -489,8 +500,9 @@ impl View {
         } else {
             keys.push(("r", "refresh"));
         }
+        keys.push(("?", "keys"));
         keys.push(("q", "quit"));
-        for hide in ["↑↓", enter, "b", "R", "Tab", "w", "r"] {
+        for hide in ["↑↓", "b", enter, "Tab", "R", "r", "w", "?"] {
             let len = keys
                 .iter()
                 .map(|(key, desc)| key.width() + desc.len() + 3)
@@ -532,7 +544,7 @@ impl View {
         let w = if c.detail {
             74.min(available)
         } else {
-            table.width.max(34).min(available)
+            table.width.max(62).min(available)
         };
         let rule = self.ink.paint(&"─".repeat(w), RULE, false);
         let mut lines = vec![self.title(c, w, age)];
@@ -541,7 +553,20 @@ impl View {
             tail.push(rule.clone());
             tail.push(self.summary_line(w));
         }
-        if height >= 9 && (!self.notice.is_empty() || self.previous.is_some()) {
+        if !c.flash.is_empty() || !c.marked.is_empty() {
+            let message = if !c.flash.is_empty() {
+                c.flash.clone()
+            } else {
+                format!(
+                    "{} marked   ·   D archive marked   ·   Esc clear",
+                    c.marked.len()
+                )
+            };
+            if (7..10).contains(&height) {
+                tail.pop();
+            }
+            tail.push(self.ink.paint(&clip(&message, w), YELLOW, true));
+        } else if height >= 9 && (!self.notice.is_empty() || self.previous.is_some()) {
             let mut msg = self.notice.clone();
             if let Some(time) = &self.previous {
                 let hint = format!("~ last known at {time}");
@@ -558,15 +583,66 @@ impl View {
                 false,
             ));
         }
+        if height >= 12 && (height >= self.rows.len() + tail.len() + 5 || c.detail || c.accounts) {
+            let mut keys = vec![
+                ("L", "login"),
+                ("A", "add"),
+                ("D", "archive"),
+                ("Z", "archive list"),
+                ("E", "copy"),
+                ("S", "stats"),
+            ];
+            while keys
+                .iter()
+                .map(|(k, v)| k.len() + v.len() + 3)
+                .sum::<usize>()
+                > w + 2
+            {
+                keys.pop();
+            }
+            if !keys.is_empty() {
+                tail.push(
+                    keys.iter()
+                        .map(|(k, v)| {
+                            self.ink.paint(k, WHITE, true) + " " + &self.ink.paint(v, DIM, false)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("  "),
+                );
+            }
+        }
         let bars = !c.accounts && !c.dates && available >= 65;
         tail.push(self.help(c, w, bars));
-        let room = height - tail.len();
+        let room = height.saturating_sub(tail.len());
         if c.detail {
-            if height >= 12 {
+            let details = self.rows[c.index].details(w, self.ink, c.accounts);
+            if room >= details.len() + 2 {
                 lines.push(String::new());
             }
-            lines.extend(self.rows[c.index].details(w, self.ink, c.accounts));
-            lines.truncate(room);
+            let n = room.saturating_sub(lines.len());
+            let top = c.scroll.min(details.len().saturating_sub(n));
+            if n < details.len()
+                && let Some(help) = tail.last_mut()
+            {
+                let hint = if w >= 40 {
+                    format!(
+                        "PgUp/PgDn scroll   {}–{} / {}   Esc back",
+                        top + 1,
+                        top + n,
+                        details.len()
+                    )
+                } else {
+                    "PgUp/PgDn scroll   Esc back".into()
+                };
+                *help = self.ink.paint(&clip(&hint, w), TEXT, true);
+            }
+            lines.extend(details.into_iter().skip(top).take(n));
+        } else if self.rows.is_empty() {
+            lines.push(self.ink.paint(
+                &clip("No profiles   ·   A add   ·   Z archive", w),
+                DIM,
+                false,
+            ));
         } else {
             if room >= self.rows.len() + 4 || room >= 10 {
                 lines.push(String::new());
@@ -575,7 +651,7 @@ impl View {
             if room > lines.len() + 1 {
                 lines.push(rule);
             }
-            let count = (room - lines.len()).min(self.rows.len());
+            let count = room.saturating_sub(lines.len()).min(self.rows.len());
             let top = c
                 .index
                 .saturating_sub(count / 2)
@@ -589,6 +665,7 @@ impl View {
         if height >= 16 && lines.len() < room && tail.len() == 3 {
             tail.insert(2, String::new());
         }
+        lines.truncate(room);
         lines.extend(tail);
         let indent = " ".repeat((width + 1 - w) / 2);
         let top = (height - lines.len()) / 2;

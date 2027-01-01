@@ -1,4 +1,6 @@
 use super::*;
+#[path = "account_panel.rs"]
+mod account_panel;
 #[path = "reconnect.rs"]
 mod reconnect;
 use std::{
@@ -115,17 +117,22 @@ impl Pty {
         n > 0
     }
     fn until(&mut self, needle: &str) -> String {
+        self.until_all(&[needle])
+    }
+    // Darwin can split a single terminal frame across several reads. Wait for
+    // all requested fields, including keys below the first matching line.
+    fn until_all(&mut self, needles: &[&str]) -> String {
         let end = Instant::now() + Duration::from_secs(10);
         loop {
             self.pump();
             let frame = String::from_utf8_lossy(&self.bytes[self.seen..]);
-            if frame.contains(needle) {
+            if needles.iter().all(|needle| frame.contains(needle)) {
                 self.seen = self.bytes.len();
                 return frame.into_owned();
             }
             assert!(
                 Instant::now() < end && self.process.try_wait().unwrap().is_none(),
-                "Expected {needle:?}, received {} bytes",
+                "Expected {needles:?}, received {} bytes",
                 frame.len()
             );
         }
@@ -268,6 +275,22 @@ fn cancelling_incognito_sign_in_releases_the_profile() {
     assert_eq!(l.count(), 0);
     assert!(!l.base.join("work").exists());
     l.run(&["account", "add", "work"], 0);
+}
+
+#[test]
+fn cancelling_incognito_login_preserves_the_existing_profile() {
+    let l = Lab::new();
+    let history = l.log(2, SID1, "Saved chat", &l.web);
+    let original = read(&history);
+    let mut p = Pty::start(l.cmd(&["account", "login", "2"]).env("LOGIN_MODE", "hold"));
+    p.until("Press Ctrl+C to cancel");
+    p.interrupt();
+    p.finish(130);
+    assert_eq!(l.count(), 0);
+    assert_eq!(read(history), original);
+    assert!(!l.base.join(".archive").exists());
+    assert!(l.activity("launches").is_empty());
+    l.run(&["account", "login", "2", "status"], 0);
 }
 #[test]
 fn every_switch_uses_a_single_temporary_screen() {
@@ -750,7 +773,7 @@ fn only_interrupted_checks_retry_and_recover_without_a_keypress() {
     fs::create_dir(l.profile(4)).unwrap();
     l.put("probe-4", "guest");
     let mut p = Pty::start(&mut l.cmd(&["account", "list"]));
-    let waiting = p.until("Retrying in");
+    let waiting = p.until_all(&["Retrying in", "r retry  R all"]);
     for label in [
         "READY",
         "RETRYING",
@@ -859,6 +882,85 @@ fn local_occupancy_changes_without_extra_network_requests() {
     p.key("q");
     p.finish(0);
     assert_eq!(l.activity("probes").len(), 3);
+}
+
+#[test]
+fn numbering_tracks_the_same_selected_profile_across_an_archive() {
+    let l = Lab::new();
+    l.status(["weekly", "ok", "login"]);
+    fs::create_dir(l.profile(4)).unwrap();
+    let mut p = Pty::start(&mut l.cmd(&["account", "list"]));
+    p.until("Next → 2");
+    p.key("\t");
+    p.until("test3@example.org");
+    p.key("jj\r");
+    p.until("codex-relay account login 3");
+    l.run(&["account", "archive", "-f", "2"], 0);
+    let shifted = p.until("codex-relay account login 2");
+    assert!(shifted.contains("test3@example.org"), "{shifted}");
+    p.key("\x1b");
+    let list = p.until("Next → 3");
+    assert!(list.contains("test4@example.org"), "{list}");
+    p.key("q");
+    p.finish(0);
+}
+
+#[test]
+fn numbering_uses_the_same_labels_for_resume_selection_and_busy_prompts() {
+    let l = Lab::new();
+    l.log(1, SID1, "First", &l.web);
+    let child = l.log(3, SID2, "Follow up", &l.web);
+    fs::write(
+        child,
+        records(&[
+            meta(SID2, &l.web),
+            user(&format!("Continue session {SID1}")),
+        ]),
+    )
+    .unwrap();
+    l.run(&["account", "archive", "-f", "2"], 0);
+    let mut p = Pty::start(&mut l.pinned("2", &["resume"]));
+    let frame = p.until("q quit");
+    assert!(
+        frame.contains("Acc 2  ·") && frame.contains("Accounts  1 → 2"),
+        "{frame}"
+    );
+    p.key("q");
+    p.finish(0);
+    let out = Pty::start(l.pinned("2", &[]).env("TERM", "xterm-ghostty")).finish(0);
+    assert!(out.contains("Account 2 selected") && out.contains("CLIENT 3"));
+    l.lock("3", json!({}));
+    let mut waiting = Pty::start(&mut active(l.pinned("2", &[])));
+    waiting.until("Account 2 unavailable. Wait? [y/N]");
+    waiting.key("\r");
+    waiting.finish(1);
+}
+
+#[test]
+fn numbering_updates_a_waiting_pin_without_changing_its_owner() {
+    let l = Lab::new();
+    fs::create_dir(l.profile(4)).unwrap();
+    l.put("probe-3", "timed");
+    let reset = chrono::Local::now().timestamp() + 900;
+    let mut p = Pty::start(
+        active(l.pinned("3", &[]))
+            .env("TEST_RESET_AT", reset.to_string())
+            .env("CODEX_RELAY_WAIT_POLL_SEC", "1"),
+    );
+    p.until("Account 3 unavailable. Wait? [y/N]");
+    p.key("y");
+    p.until(" · account 3");
+    l.run(&["account", "archive", "-f", "2"], 0);
+    p.until(" · account 2");
+    let lease: Value =
+        serde_json::from_str(&read(l.locks.join(format!("{}.json", p.process.id())))).unwrap();
+    assert_eq!(lease["pinned_account"], "3");
+    assert_eq!(lease["reserved_account"], "3");
+    l.put("probe-3", "ok");
+    let out = p.finish(0);
+    assert!(out.contains("Account 2 selected") && out.contains("CLIENT 3"));
+    assert_eq!(l.activity("launches"), ["3"]);
+    assert_eq!(l.count(), 0);
 }
 #[test]
 fn picker_handles_unicode_search() {

@@ -56,7 +56,7 @@ Chats across profiles
   codex-relay --relocate OLD NEW  Reconnect local chats after a folder move
 
 Relay tools
-  codex-relay account list        Show limits and open windows
+  codex-relay account list        Check limits and manage profiles
   codex-relay account add <name>  Add an account
   codex-relay account --help      Show all account commands
   codex-relay nosleep             Show sleep protection status
@@ -190,7 +190,7 @@ fn run() -> Result<i32> {
         let account_free =
             cli.command == "update" || cli.has_any(&["-h", "--help", "-V", "--version"]);
         if !app.config.exclude_default || !local.pin.is_empty() || !account_free {
-            app.resolve(&local.pin)?.configure(&mut client);
+            app.by_key(&local.pin)?.configure(&mut client);
         }
         if matches!(cli.command.as_str(), "login" | "logout") && !cli.has_any(&["--help", "-h"]) {
             probe::invalidate(&app)?;
